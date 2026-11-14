@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "whisper-realtime"
+version = "0.1.0"
+description = "Benchmark harness for realtime-CPU Whisper experiments"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "jiwer>=3.0",
+]
+
+[project.optional-dependencies]
+whisper = ["openai-whisper>=20231117", "torch"]
+data = ["datasets>=2.18", "soundfile>=0.12"]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+whisper-bench = "whisper_realtime.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
