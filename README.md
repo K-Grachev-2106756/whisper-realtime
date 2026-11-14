@@ -1,0 +1,169 @@
+# Бенчмарк Whisper для realtime на CPU
+
+Репозиторий измеряет, как оптимизации модели влияют на качество и скорость распознавания английской речи на CPU. В прогон подставляется объект с одним контрактом: квантизация, ONNX и `torch.compile` / `jit.trace` не требуют переписывать метрики и цикл по датасету.
+
+## Датасет
+
+Основной корпус — **LibriSpeech test-clean**:
+
+- Hugging Face: `openslr/librispeech_asr`, файл `clean/test/0000.parquet`
+- около 2620 фраз, 5.4 часа, **350 МБ**
+
+У корпуса проверенные тексты, по этому сплиту публикуют WER для Whisper, а длина фраз позволяет нарезать их на порции. Более трудное условие — `other/test` (test-other), тоже около 350 МБ. `validation` — dev того же размера.
+
+Весь LibriSpeech — это около 1000 часов обучающей речи. Конфиг `clean` на Hugging Face весит **28 ГБ**: `train.100` около 6 ГБ и `train.360` около 22 ГБ. Эти части нужны, чтобы учить модель, и в бенчмарк не входят. Загрузчик берёт только parquet запрошенного сплита. `load_dataset(..., split="test")` так не умеет: библиотека сначала готовит все сплиты конфига, и train начинает качаться вместе с тестом.
+
+Свой английский корпус подключается JSONL-манифестом. Каждая строка:
+
+```json
+{"id": "utt-1", "audio": "utt-1.wav", "text": "hello world"}
+```
+
+`audio` ищется относительно файла манифеста.
+
+## Метрики
+
+Нормализация текста берётся из `whisper.normalizers.EnglishTextNormalizer`, когда установлен `openai-whisper`. Это та же нормализация, которой Whisper считает WER. Декодирование в бенчмарке жадное: temperature 0, без beam search и без `condition_on_previous_text`, чтобы прогон повторялся. Эти настройки меняются флагами CLI. Без пакета `openai-whisper` используется упрощённый английский нормализатор, и отчёт пишет его имя (`basic-english`).
+
+Заголовочное качество — **micro WER / CER**: сумма вставок, удалений и замен, делённая на число слов или символов во всех эталонах. Macro — среднее по фразам, оно тоже есть в JSON. Пробел входит в CER как символ.
+
+Скорость:
+
+| Поле | Смысл |
+| --- | --- |
+| `latency_s` | Время одного `transcribe` на целой фразе. Чтение датасета и ресемплинг в это время не входят. |
+| `rtf_corpus` | Суммарное время счёта / суммарная длительность аудио. Значение ниже 1 означает, что счёт быстрее реального времени. |
+| `chunk_latency_s` | Время каждой последовательной порции. |
+| `simulated_lag_s` | Насколько финальная гипотеза опаздывает к концу фразы, если порции приходят в реальном времени и обрабатываются по одной на одном CPU. |
+| `deadline_miss_rate` | Доля порций, у которых время счёта больше длительности самой порции. |
+
+`whisper.transcribe` дополняет лог-мел тишиной до 30 секунд и гоняет энкодер по этому окну. Короткая порция на CPU стоит почти как 30 секунд аудио, поэтому RTF порции растёт при уменьшении `--chunk-s`. Длину порции имеет смысл перебирать, а не фиксировать один раз.
+
+## Установка
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e ".[whisper,data,dev]"
+```
+
+Проверка логики без модели и без скачивания LibriSpeech:
+
+```bash
+pytest
+```
+
+## Запуск
+
+Короткий прогон tiny.en на первых 20 фразах test-clean. Веса модели и аудио скачиваются при первом запуске.
+
+```bash
+whisper-bench --model tiny.en --subset clean --split test --limit 20 --output results/tiny.json
+```
+
+Только полные фразы, более тяжёлая модель, test-other:
+
+```bash
+whisper-bench --mode offline --model base.en --subset other --limit 50 --output results/base-other.json
+```
+
+Потоковые порции по 5 секунд. Порции идут строго по одной, без батча:
+
+```bash
+whisper-bench --mode streaming --strategy independent --chunk-s 5 --limit 20 --output results/stream.json
+```
+
+`--strategy growing-buffer` после каждой порции заново распознаёт весь накопленный буфер. Последний вызов видит фразу целиком, поэтому финальный WER близок к offline, а RTF и simulated lag показывают цену повторных проходов. `--max-window-s` оставляет модели только хвост буфера.
+
+`--strategy independent` распознаёт каждую порцию отдельно и склеивает тексты. Каждый сэмпл проходит через модель один раз. Это политика, на которой имеет смысл смотреть, укладывается ли CPU в реальное время.
+
+Полезные флаги: `--threads`, `--device cpu`, `--beam-size` (по умолчанию жадный декодинг), `--temperature 0`, `--no-warmup`, `--summary-only`. По умолчанию `fp16` выключен, `condition_on_previous_text` тоже выключен: фразы независимы, прогон воспроизводим.
+
+Перебор длины порции из Python:
+
+```python
+from whisper_realtime import (
+    BenchmarkConfig,
+    OpenAIWhisperEngine,
+    load_librispeech,
+    run_benchmark,
+)
+
+engine = OpenAIWhisperEngine(model_name="tiny.en", device="cpu", fp16=False)
+data = load_librispeech(subset="clean", split="test", limit=20)
+for chunk_s in (2.0, 5.0, 10.0, 30.0):
+    report = run_benchmark(
+        engine,
+        data,
+        BenchmarkConfig(modes=("streaming",), chunk_s=chunk_s, warmup=False),
+    )
+    print(chunk_s, report.streaming.rtf_corpus, report.streaming.wer.micro)
+```
+
+## Контракт движка
+
+Раннер зависит от протокола, а не от `whisper.Whisper`.
+
+```python
+class AsrEngine:
+    name: str
+
+    def transcribe(self, samples, sample_rate) -> str:
+        """Одна моно-волна -> текст этой волны. Без памяти между вызовами."""
+```
+
+Объект с методом `open_stream()` сам управляет потоковой сессией. Сессия принимает порции по одной:
+
+```python
+session.reset()
+session.push(chunk, sample_rate)  # гипотеза на текущий момент
+session.finish()                   # финальный текст
+```
+
+Если `open_stream` нет, раннер оборачивает `transcribe` стратегией из конфига. `StreamingAdapter` нужен, когда политика порций — часть объекта эксперимента: раннер тогда берёт сессию адаптера и не подменяет стратегию.
+
+```python
+from whisper_realtime import StreamingAdapter, run_benchmark
+
+run_benchmark(StreamingAdapter(engine, strategy="independent"), data, config)
+```
+
+Состояние потока живёт в сессии. Движок между вызовами `transcribe` контекст не хранит.
+
+## Куда встают оптимизации
+
+Квантизация и `torch.compile`, если у модуля остаётся `transcribe`, подставляются в готовый движок:
+
+```python
+import torch
+import whisper
+from whisper_realtime import OpenAIWhisperEngine, run_benchmark
+
+model = whisper.load_model("tiny.en", device="cpu")
+# Например: динамическая квантизация Linear или compile энкодера и декодера.
+engine = OpenAIWhisperEngine(model=model, model_name="tiny.en-experiment")
+report = run_benchmark(engine, data, config)
+```
+
+`model_name` здесь подпись в отчёте. Имеет смысл компилировать `model.encoder` и `model.decoder`: у `transcribe` много питоновского управления, и `torch.compile` всего модуля часто распадается на граф-брейки.
+
+ONNX и `torch.jit.trace` меняют сам вызов. Трассированный энкодер ждёт мел фиксированной формы, это уже другой runtime. Для него пишется новый класс с `transcribe` и, если у декодера есть свой кэш, с `open_stream`. Регистрация:
+
+```python
+from whisper_realtime import register_engine, run_benchmark
+
+@register_engine("onnx")
+class OnnxWhisperEngine:
+    def __init__(self, session):
+        self._session = session
+        self.name = "whisper-onnx"
+
+    def transcribe(self, samples, sample_rate) -> str:
+        ...
+        return text
+
+    def describe(self) -> dict:
+        return {"kind": "onnx"}
+```
+
+После импорта модуля движок доступен раннеру. Метрики, нарезка порций и отчёт остаются теми же. Для движка внутри репозитория добавьте импорт в `src/whisper_realtime/engines/__init__.py`.

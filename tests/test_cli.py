@@ -1,0 +1,61 @@
+import json
+
+import numpy as np
+import pytest
+
+from whisper_realtime.cli import main
+from tests.support import write_wav
+
+
+def test_help_exits_cleanly():
+    with pytest.raises(SystemExit) as caught:
+        main(["--help"])
+    assert caught.value.code == 0
+
+
+def test_cli_runs_a_manifest_through_both_modes(tmp_path, monkeypatch):
+    write_wav(tmp_path / "a.wav", np.zeros(48_000, dtype=np.float32))
+    manifest = tmp_path / "data.jsonl"
+    manifest.write_text(
+        json.dumps({"id": "a", "audio": "a.wav", "text": "Hello Hello Hello"}) + "\n",
+        encoding="utf-8",
+    )
+    output = tmp_path / "out.json"
+
+    class Fake:
+        name = "fake"
+
+        def __init__(self):
+            self.lengths: list[int] = []
+
+        def transcribe(self, samples, sample_rate):
+            self.lengths.append(len(samples))
+            return "hello"
+
+        def describe(self):
+            return {"kind": "fake"}
+
+    fake = Fake()
+    monkeypatch.setattr("whisper_realtime.cli.create_engine", lambda *args, **kwargs: fake)
+    exit_code = main(
+        [
+            "--manifest",
+            str(manifest),
+            "--output",
+            str(output),
+            "--no-warmup",
+            "--chunk-s",
+            "1",
+            "--quiet",
+        ]
+    )
+    payload = json.loads(output.read_text(encoding="utf-8"))
+    assert exit_code == 0
+    assert fake.lengths == [48_000, 16_000, 16_000, 16_000]
+    assert payload["engine"] == "fake"
+    assert payload["normalizer"] in {"basic-english", "whisper-english"}
+    assert payload["offline"]["wer"]["micro"] == pytest.approx(2 / 3)
+    assert payload["streaming"]["wer"]["micro"] == pytest.approx(0.0)
+    assert payload["streaming"]["chunks"] == 3
+    assert payload["streaming"]["utterances"][0]["hypothesis"] == "hello hello hello"
+    assert payload["engine_info"]["kind"] == "fake"
