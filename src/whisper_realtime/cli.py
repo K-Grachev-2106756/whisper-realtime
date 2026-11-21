@@ -20,7 +20,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="whisper-bench",
         description=(
-            "Measure WER, CER, and latency for a Whisper-compatible engine on English speech."
+            "Measure WER, CER, latency, and energy for a Whisper-compatible engine on English speech."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(

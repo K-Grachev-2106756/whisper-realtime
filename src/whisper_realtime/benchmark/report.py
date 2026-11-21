@@ -5,6 +5,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from whisper_realtime.benchmark.config import BenchmarkConfig
+from whisper_realtime.metrics.energy import sum_energy
 from whisper_realtime.metrics.latency import Distribution
 from whisper_realtime.metrics.scoring import ErrorRate, PairScore, summarize_errors
 
@@ -31,6 +32,13 @@ DEFINITIONS = {
     ),
     "deadline_miss_rate": "Fraction of chunks whose compute time exceeds the chunk's audio duration.",
     "chunk_latency_s": "Wall-clock time of each sequential chunk transcription.",
+    "energy_j": (
+        "Energy in joules for the timed transcription calls. CUDA devices use the NVML "
+        "energy counter. CPU devices use the RAPL package counter, or a TDP estimate "
+        "when the kernel does not expose RAPL. Loading and resampling are excluded."
+    ),
+    "energy_j_per_audio_s": "Total transcription energy divided by total audio duration.",
+    "energy_source": "rapl, cpu-tdp, nvml, nvml-power, or unavailable.",
 }
 
 
@@ -42,6 +50,7 @@ class OfflineUtterance:
     audio_s: float
     latency_s: float
     rtf: float
+    energy_j: float | None
     wer: float
     cer: float
 
@@ -55,6 +64,7 @@ class StreamingUtterance:
     total_compute_s: float
     flush_s: float
     rtf: float
+    energy_j: float | None
     simulated_lag_s: float
     deadline_misses: int
     chunks: int
@@ -73,6 +83,9 @@ class OfflineReport:
     latency_s: Distribution
     audio_s_total: float
     compute_s_total: float
+    energy_j_total: float | None
+    energy_j_per_audio_s: float | None
+    energy_source: str
     utterances_scored: int
     utterances: tuple[OfflineUtterance, ...]
 
@@ -94,6 +107,9 @@ class StreamingReport:
     chunks: int
     audio_s_total: float
     compute_s_total: float
+    energy_j_total: float | None
+    energy_j_per_audio_s: float | None
+    energy_source: str
     utterances_scored: int
     utterances: tuple[StreamingUtterance, ...]
 
@@ -115,6 +131,9 @@ class BenchmarkReport:
     dataset: str
     normalizer: str
     num_utterances: int
+    energy_device: str
+    energy_source: str
+    energy_note: str | None
     offline: OfflineReport | None
     streaming: StreamingReport | None
     config: BenchmarkConfig
@@ -130,10 +149,13 @@ class BenchmarkReport:
 def build_offline_report(
     rows: Sequence[OfflineUtterance],
     scores: Sequence[PairScore],
+    *,
+    energy_source: str,
 ) -> OfflineReport:
     wer, cer = summarize_errors(scores)
     audio = sum(row.audio_s for row in rows)
     compute = sum(row.latency_s for row in rows)
+    energy = sum_energy([row.energy_j for row in rows])
     return OfflineReport(
         wer=wer,
         cer=cer,
@@ -142,6 +164,9 @@ def build_offline_report(
         latency_s=Distribution.from_values([row.latency_s for row in rows]),
         audio_s_total=audio,
         compute_s_total=compute,
+        energy_j_total=energy,
+        energy_j_per_audio_s=_energy_rate(energy, audio),
+        energy_source=energy_source,
         utterances_scored=sum(score.scored for score in scores),
         utterances=tuple(rows),
     )
@@ -155,10 +180,12 @@ def build_streaming_report(
     requested_strategy: str,
     chunk_s: float,
     max_window_s: float | None,
+    energy_source: str,
 ) -> StreamingReport:
     wer, cer = summarize_errors(scores)
     audio = sum(row.audio_s for row in rows)
     compute = sum(row.total_compute_s for row in rows)
+    energy = sum_energy([row.energy_j for row in rows])
     chunk_latencies = [latency for row in rows for latency in row.chunk_latency_s]
     chunks = sum(row.chunks for row in rows)
     misses = sum(row.deadline_misses for row in rows)
@@ -178,6 +205,9 @@ def build_streaming_report(
         chunks=chunks,
         audio_s_total=audio,
         compute_s_total=compute,
+        energy_j_total=energy,
+        energy_j_per_audio_s=_energy_rate(energy, audio),
+        energy_source=energy_source,
         utterances_scored=sum(score.scored for score in scores),
         utterances=tuple(rows),
     )
@@ -197,7 +227,8 @@ def format_summary(report: BenchmarkReport) -> str:
             "offline: "
             f"WER {_pct(offline.wer.micro)}  CER {_pct(offline.cer.micro)}  "
             f"RTF {offline.rtf_corpus:.3f}  "
-            f"latency p50 {offline.latency_s.p50:.3f}s  p90 {offline.latency_s.p90:.3f}s"
+            f"latency p50 {offline.latency_s.p50:.3f}s  p90 {offline.latency_s.p90:.3f}s  "
+            f"{_energy_text(offline.energy_j_total, offline.energy_j_per_audio_s, offline.energy_source)}"
         )
     if report.streaming is not None:
         streaming = report.streaming
@@ -211,7 +242,8 @@ def format_summary(report: BenchmarkReport) -> str:
             f"lag p50 {streaming.simulated_lag_s.p50:.3f}s  "
             f"p90 {streaming.simulated_lag_s.p90:.3f}s  "
             f"chunk p50 {streaming.chunk_latency_s.p50:.3f}s  "
-            f"deadline misses {_pct(streaming.deadline_miss_rate)}"
+            f"deadline misses {_pct(streaming.deadline_miss_rate)}  "
+            f"{_energy_text(streaming.energy_j_total, streaming.energy_j_per_audio_s, streaming.energy_source)}"
         )
     return "\n".join(lines)
 
@@ -241,3 +273,16 @@ def collect_environment() -> EnvironmentInfo:
 
 def _pct(rate: float) -> str:
     return f"{rate * 100:.2f}%"
+
+
+def _energy_rate(joules: float | None, audio_s: float) -> float | None:
+    if joules is None or audio_s <= 0:
+        return None
+    return joules / audio_s
+
+
+def _energy_text(joules: float | None, per_audio_s: float | None, source: str) -> str:
+    if joules is None:
+        return f"energy n/a ({source})"
+    rate = "" if per_audio_s is None else f"  {per_audio_s:.3f} J/s"
+    return f"energy {joules:.3f} J{rate} ({source})"

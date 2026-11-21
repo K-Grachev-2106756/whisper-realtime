@@ -132,3 +132,14 @@ def test_duplicate_registration_is_rejected():
         register_engine(name)(Echo)
     with pytest.raises(ValueError, match="already registered"):
         register_engine(name)(Echo)
+
+
+def test_cuda_device_prepares_the_runtime_before_transcribe(monkeypatch):
+    calls: list[str] = []
+    monkeypatch.setattr(
+        "whisper_realtime.engines.openai_whisper.prepare_cuda_runtime",
+        lambda: calls.append("prep"),
+    )
+    engine = OpenAIWhisperEngine(model=FakeModel(), model_name="tiny.en", device="cuda")
+    assert engine.transcribe(np.zeros(16, dtype=np.float32), 16_000) == "Hello there"
+    assert calls == ["prep"]

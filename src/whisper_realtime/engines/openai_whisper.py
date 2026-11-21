@@ -17,6 +17,7 @@ from typing import Any
 import numpy as np
 
 from whisper_realtime.audio import TARGET_SAMPLE_RATE
+from whisper_realtime.cuda_runtime import prepare_cuda_runtime
 from whisper_realtime.engines.registry import register_engine
 
 
@@ -116,6 +117,8 @@ class OpenAIWhisperEngine:
         return str(text).strip()
 
     def _ensure_model(self) -> Any:
+        if str(self.device).startswith("cuda"):
+            prepare_cuda_runtime()
         if self.num_threads is not None and not self._threads_ready:
             import torch
 

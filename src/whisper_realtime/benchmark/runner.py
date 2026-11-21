@@ -24,6 +24,7 @@ from whisper_realtime.benchmark.report import (
 )
 from whisper_realtime.data.samples import Utterance
 from whisper_realtime.engines.base import engine_details
+from whisper_realtime.metrics.energy import accelerator, open_energy_meter, sum_energy
 from whisper_realtime.metrics.scoring import PairScore, score_pair
 from whisper_realtime.metrics.text import resolve_normalizer
 from whisper_realtime.metrics.latency import simulate_sequential_lag
@@ -41,8 +42,9 @@ def run_benchmark(
     dataset: str = "custom",
     metadata: dict[str, Any] | None = None,
     progress: Progress = None,
+    energy_meter: Any = None,
 ) -> BenchmarkReport:
-    """Evaluate ``recognizer`` and return WER, CER, and latency.
+    """Evaluate ``recognizer`` and return WER, CER, latency, and energy.
 
     ``recognizer`` must implement ``transcribe``. When it also implements
     ``open_stream``, the streaming pass uses that session. Otherwise each
@@ -52,6 +54,7 @@ def run_benchmark(
         raise ValueError("benchmark dataset is empty")
     config = config or BenchmarkConfig()
     normalizer = normalizer or resolve_normalizer()
+    meter = energy_meter if energy_meter is not None else open_energy_meter(recognizer)
     prepared = [_prepare(utterance) for utterance in utterances]
     if config.warmup:
         _log(progress, "warmup")
@@ -60,9 +63,9 @@ def run_benchmark(
     offline = None
     streaming = None
     if "offline" in config.modes:
-        offline = _run_offline(recognizer, prepared, normalizer, progress)
+        offline = _run_offline(recognizer, prepared, normalizer, meter, progress)
     if "streaming" in config.modes:
-        streaming = _run_streaming(recognizer, prepared, config, normalizer, progress)
+        streaming = _run_streaming(recognizer, prepared, config, normalizer, meter, progress)
 
     return BenchmarkReport(
         created_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -70,6 +73,9 @@ def run_benchmark(
         dataset=dataset,
         normalizer=str(getattr(normalizer, "name", normalizer.__class__.__name__)),
         num_utterances=len(prepared),
+        energy_device=accelerator(recognizer),
+        energy_source=str(getattr(meter, "source", "unavailable")),
+        energy_note=getattr(meter, "note", None),
         offline=offline,
         streaming=streaming,
         config=config,
@@ -100,14 +106,14 @@ def _warmup(recognizer: Any, config: BenchmarkConfig) -> None:
         session.finish()
 
 
-def _run_offline(recognizer: Any, utterances: Sequence[Utterance], normalizer: Any, progress: Progress):
+def _run_offline(recognizer: Any, utterances: Sequence[Utterance], normalizer: Any, meter: Any, progress: Progress):
     _log(progress, f"offline: {len(utterances)} utterances")
     rows: list[OfflineUtterance] = []
     scores: list[PairScore] = []
     total = len(utterances)
     for index, utterance in enumerate(utterances, start=1):
         _log(progress, f"offline {index}/{total} {utterance.id}")
-        hypothesis, latency_s = _transcribe_full(recognizer, utterance)
+        hypothesis, latency_s, energy_j = _transcribe_full(recognizer, utterance, meter)
         score = score_pair(utterance.text, hypothesis, normalizer)
         scores.append(score)
         audio_s = utterance.duration_s
@@ -119,11 +125,12 @@ def _run_offline(recognizer: Any, utterances: Sequence[Utterance], normalizer: A
                 audio_s=audio_s,
                 latency_s=latency_s,
                 rtf=(latency_s / audio_s) if audio_s else 0.0,
+                energy_j=energy_j,
                 wer=score.wer,
                 cer=score.cer,
             )
         )
-    return build_offline_report(rows, scores)
+    return build_offline_report(rows, scores, energy_source=str(getattr(meter, "source", "unavailable")))
 
 
 def _run_streaming(
@@ -131,6 +138,7 @@ def _run_streaming(
     utterances: Sequence[Utterance],
     config: BenchmarkConfig,
     normalizer: Any,
+    meter: Any,
     progress: Progress,
 ):
     _log(progress, f"streaming: {len(utterances)} utterances, chunk {config.chunk_s:.3f}s")
@@ -150,7 +158,7 @@ def _run_streaming(
         if strategy_name is None:
             strategy_name = str(getattr(session, "strategy_name", "custom"))
             max_window_s = getattr(session, "max_window_s", None)
-        row = _stream_utterance(session, utterance, config.chunk_s, normalizer)
+        row = _stream_utterance(session, utterance, config.chunk_s, normalizer, meter)
         rows.append(row.utterance)
         scores.append(row.score)
     return build_streaming_report(
@@ -160,6 +168,7 @@ def _run_streaming(
         requested_strategy=config.streaming_strategy,
         chunk_s=config.chunk_s,
         max_window_s=max_window_s,
+        energy_source=str(getattr(meter, "source", "unavailable")),
     )
 
 
@@ -169,24 +178,27 @@ class _Streamed:
         self.score = score
 
 
-def _stream_utterance(session: Any, utterance: Utterance, chunk_s: float, normalizer: Any) -> _Streamed:
+def _stream_utterance(session: Any, utterance: Utterance, chunk_s: float, normalizer: Any, meter: Any) -> _Streamed:
     chunk_audio: list[float] = []
     chunk_latency: list[float] = []
+    energies: list[float | None] = []
     if utterance.samples.size:
         for chunk in iter_chunks(utterance.samples, utterance.sample_rate, chunk_s):
-            start = time.perf_counter()
             try:
-                session.push(chunk, utterance.sample_rate)
+                _, latency_s, energy_j = _measure(
+                    meter,
+                    lambda samples=chunk: session.push(samples, utterance.sample_rate),
+                )
             except Exception as exc:
                 raise RuntimeError(f"streaming failed for utterance {utterance.id}") from exc
             chunk_audio.append(len(chunk) / float(utterance.sample_rate))
-            chunk_latency.append(time.perf_counter() - start)
-    start = time.perf_counter()
+            chunk_latency.append(latency_s)
+            energies.append(energy_j)
     try:
-        hypothesis = session.finish()
+        hypothesis, flush_s, flush_j = _measure(meter, session.finish)
     except Exception as exc:
         raise RuntimeError(f"streaming failed for utterance {utterance.id}") from exc
-    flush_s = time.perf_counter() - start
+    energies.append(flush_j)
     hypothesis = _as_text(hypothesis, utterance.id)
     schedule = simulate_sequential_lag(chunk_audio, chunk_latency)
     audio_s = utterance.duration_s
@@ -201,6 +213,7 @@ def _stream_utterance(session: Any, utterance: Utterance, chunk_s: float, normal
             total_compute_s=total_compute_s,
             flush_s=flush_s,
             rtf=(total_compute_s / audio_s) if audio_s else 0.0,
+            energy_j=sum_energy(energies),
             simulated_lag_s=schedule.simulated_lag_s + flush_s,
             deadline_misses=schedule.deadline_misses,
             chunks=len(chunk_latency),
@@ -213,16 +226,25 @@ def _stream_utterance(session: Any, utterance: Utterance, chunk_s: float, normal
     )
 
 
-def _transcribe_full(recognizer: Any, utterance: Utterance) -> tuple[str, float]:
+def _transcribe_full(recognizer: Any, utterance: Utterance, meter: Any) -> tuple[str, float, float | None]:
     if utterance.samples.size == 0:
-        return "", 0.0
-    start = time.perf_counter()
+        return "", 0.0, 0.0
     try:
-        hypothesis = recognizer.transcribe(utterance.samples, utterance.sample_rate)
+        hypothesis, latency_s, energy_j = _measure(
+            meter,
+            lambda: recognizer.transcribe(utterance.samples, utterance.sample_rate),
+        )
     except Exception as exc:
         raise RuntimeError(f"transcription failed for utterance {utterance.id}") from exc
-    latency_s = time.perf_counter() - start
-    return _as_text(hypothesis, utterance.id), latency_s
+    return _as_text(hypothesis, utterance.id), latency_s, energy_j
+
+
+def _measure(meter: Any, call: Callable[[], Any]) -> tuple[Any, float, float | None]:
+    with meter.measure() as capture:
+        start = time.perf_counter()
+        value = call()
+        latency_s = time.perf_counter() - start
+    return value, latency_s, capture.joules
 
 
 def _as_text(value: object, utterance_id: str) -> str:
