@@ -25,7 +25,7 @@
 
 Нормализация текста берётся из `whisper.normalizers.EnglishTextNormalizer`, когда установлен `openai-whisper`. Это та же нормализация, которой Whisper считает WER. Декодирование в бенчмарке жадное: temperature 0, без beam search и без `condition_on_previous_text`, чтобы прогон повторялся. Эти настройки меняются флагами CLI. Без пакета `openai-whisper` используется упрощённый английский нормализатор, и отчёт пишет его имя (`basic-english`).
 
-Заголовочное качество — **micro WER / CER**: сумма вставок, удалений и замен, делённая на число слов или символов во всех эталонах. Macro — среднее по фразам, оно тоже есть в JSON. Пробел входит в CER как символ.
+Заголовочное качество — **micro WER / CER**: сумма вставок, удалений и замен, делённая на число слов или символов во всех эталонах. Macro — среднее по фразам, оно тоже есть в JSON. Пробел входит в CER как символ. В отчёте лежат исходные строки, а ошибка считается по нормализованным: регистр и крайние пробелы снимаются всегда.
 
 Скорость:
 
@@ -36,7 +36,7 @@
 | `chunk_latency_s` | Время каждой последовательной порции. |
 | `simulated_lag_s` | Насколько финальная гипотеза опаздывает к концу фразы, если порции приходят в реальном времени и обрабатываются по одной на одном CPU. |
 | `deadline_miss_rate` | Доля порций, у которых время счёта больше длительности самой порции. |
-| `energy_j` | Энергия счёта в джоулях. Чтение датасета и ресемплинг не входят. `--device cuda` читает счётчик NVML. `--device cpu` читает RAPL пакета; если ядро его не отдаёт, берётся оценка `TDP × время CPU процесса / число ядер`, и отчёт пишет источник `cpu-tdp`. |
+| `energy_j` | Энергия счёта в джоулях, у фразы `energy_j`, по корпусу `energy_j_total`. Чтение датасета и ресемплинг не входят. `--device cuda` читает счётчик NVML (`nvml`). `--device cpu` читает RAPL пакета (`rapl`). Если RAPL нет, известный CPU оценивается как `TDP × время CPU процесса / число ядер` (`cpu-tdp`; сейчас это Ryzen 7 7800X3D, 120 Вт). Для остальных CPU поле пустое, источник `unavailable`. |
 | `energy_j_per_audio_s` | Суммарная энергия / суммарная длительность аудио. |
 
 `whisper.transcribe` дополняет лог-мел тишиной до 30 секунд и гоняет энкодер по этому окну. Короткая порция на CPU стоит почти как 30 секунд аудио, поэтому RTF порции растёт при уменьшении `--chunk-s`. Длину порции имеет смысл перебирать, а не фиксировать один раз.
@@ -57,7 +57,7 @@ pytest
 
 ## Запуск
 
-Короткий прогон tiny.en на первых 20 фразах test-clean. Веса модели и аудио скачиваются при первом запуске.
+Короткий прогон tiny.en на первых 20 фразах test-clean. Без `--mode` считаются оба прохода, offline и streaming. Веса модели и аудио скачиваются при первом запуске.
 
 ```bash
 whisper-bench --model tiny.en --subset clean --split test --limit 20 --output results/tiny.json
@@ -101,6 +101,26 @@ for chunk_s in (2.0, 5.0, 10.0, 30.0):
     )
     print(chunk_s, report.streaming.rtf_corpus, report.streaming.wer.micro)
 ```
+
+## OpenVINO
+
+Экспорт конвертирует чекпоинт Whisper в OpenVINO IR и сжимает веса через NNCF. Имя модели то же, что у обычного прогона: `tiny.en`, `base`, `small.en` или полный id `openai/whisper-tiny.en`. По умолчанию веса INT8, каталог `models/openvino/<модель>-<формат>`.
+
+```bash
+pip install --upgrade-strategy eager -e ".[openvino]"
+whisper-openvino-export --model tiny.en
+whisper-openvino-export --model base.en --weight-format fp16
+```
+
+Если команда `whisper-openvino-export` ещё не видна в окружении, тот же вход: `python -m whisper_realtime.openvino_export`.
+
+После экспорта тот же `whisper-bench` меряет скорость. Движок `openvino` отдаёт текст через `transcribe`, поэтому метрики, порции и отчёт остаются прежними.
+
+```bash
+whisper-bench --engine openvino --model tiny.en --weight-format int8 --limit 20 --output results/tiny-openvino.json
+```
+
+`--weight-format` — `fp32`, `fp16`, `int8` или `int4`. `--threads` задаёт `INFERENCE_NUM_THREADS`, `--device cpu` запускает плагин OpenVINO `CPU`. На Ryzen 7 7800X3D доступен этот плагин; `GPU` и `NPU` относятся к графике и NPU Intel. Первая секунда тишины в конце экспорта компилирует граф. Повторный бенчмарк берёт кэш из каталога модели. `--no-check` этот прогон пропускает.
 
 ## Контракт движка
 

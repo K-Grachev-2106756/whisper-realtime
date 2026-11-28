@@ -7,6 +7,62 @@ from whisper_realtime.cli import main
 from tests.support import write_wav
 
 
+def test_openvino_engine_receives_benchmark_options(tmp_path, monkeypatch):
+    write_wav(tmp_path / "a.wav", np.zeros(16_000, dtype=np.float32))
+    manifest = tmp_path / "data.jsonl"
+    manifest.write_text(
+        json.dumps({"id": "a", "audio": "a.wav", "text": "hello"}) + "\n",
+        encoding="utf-8",
+    )
+    seen = {}
+
+    class Fake:
+        name = "openvino-fake"
+
+        def transcribe(self, samples, sample_rate):
+            return "hello"
+
+        def describe(self):
+            return {"kind": "openvino"}
+
+    def capture(name, **kwargs):
+        seen["name"] = name
+        seen["kwargs"] = kwargs
+        return Fake()
+
+    monkeypatch.setattr("whisper_realtime.cli.create_engine", capture)
+    exit_code = main(
+        [
+            "--engine",
+            "openvino",
+            "--model",
+            "base.en",
+            "--weight-format",
+            "fp16",
+            "--threads",
+            "4",
+            "--beam-size",
+            "2",
+            "--manifest",
+            str(manifest),
+            "--output",
+            str(tmp_path / "out.json"),
+            "--mode",
+            "offline",
+            "--no-warmup",
+            "--quiet",
+        ]
+    )
+    assert exit_code == 0
+    assert seen["name"] == "openvino"
+    assert seen["kwargs"]["model_name"] == "base.en"
+    assert seen["kwargs"]["weight_format"] == "fp16"
+    assert seen["kwargs"]["num_threads"] == 4
+    assert seen["kwargs"]["beam_size"] == 2
+    assert seen["kwargs"]["device"] == "cpu"
+    assert seen["kwargs"]["language"] == "en"
+
+
 def test_help_exits_cleanly():
     with pytest.raises(SystemExit) as caught:
         main(["--help"])
