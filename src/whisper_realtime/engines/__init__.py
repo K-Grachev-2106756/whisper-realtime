@@ -6,11 +6,13 @@ engines call ``register_engine`` and then ``run_benchmark`` directly.
 """
 
 from whisper_realtime.engines.base import AsrEngine
+from whisper_realtime.engines.faster_whisper import FasterWhisperEngine
 from whisper_realtime.engines.openai_whisper import OpenAIWhisperEngine
 from whisper_realtime.engines.registry import available_engines, create_engine, register_engine
 
 __all__ = [
     "AsrEngine",
+    "FasterWhisperEngine",
     "OpenAIWhisperEngine",
     "available_engines",
     "create_engine",

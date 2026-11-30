@@ -15,6 +15,7 @@ dependencies = [
 
 [project.optional-dependencies]
 whisper = ["openai-whisper>=20231117", "torch"]
+faster = ["faster-whisper>=1.1"]
 data = ["datasets>=2.18", "soundfile>=0.12"]
 dev = ["pytest>=8.0"]
 

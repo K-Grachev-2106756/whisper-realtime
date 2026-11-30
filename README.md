@@ -134,6 +134,27 @@ run_benchmark(StreamingAdapter(engine, strategy="independent"), data, config)
 
 ## Куда встают оптимизации
 
+Динамическая INT8-квантизация линейных слоёв встроена в CPU-движок. Для сравнения нужны два прогона с одинаковыми данными и настройками декодирования:
+
+```bash
+whisper-bench --model tiny.en --device cpu --limit 20 --output results/tiny-fp32.json
+whisper-bench --model tiny.en --device cpu --quantization dynamic-int8 --limit 20 --output results/tiny-int8.json
+```
+
+Квантизуются веса `torch.nn.Linear` и `whisper.model.Linear`; последний сначала преобразуется в базовый `torch.nn.Linear` с теми же параметрами, как того требует API PyTorch. Входы и выходы слоёв остаются с плавающей точкой, а свёртки, embeddings и LayerNorm не меняются. Квантизация выполняется один раз при загрузке модели, до warmup и измеряемых вызовов. Движок проверяет, что все найденные линейные слои действительно заменены на INT8. В JSON её название попадает в `engine` и `engine_info.quantization`.
+
+Для частичной квантизации используйте `--quantization encoder-int8` или `--quantization decoder-int8`. Отчёт записывает число переведённых слоёв в `engine_info.quantized_linear_layers`. Для сравнения числа потоков меняйте `--threads`, оставляя модель, набор записей и настройки декодирования одинаковыми.
+
+Для сравнения с CTranslate2 установите `pip install -e ".[whisper,data,faster]"`. Запуск на CPU с жадным декодированием:
+
+```bash
+whisper-bench --engine faster-whisper --model tiny.en --compute-type int8 --threads 8
+```
+
+На GPU сравните обычный `--device cuda --fp16` с теми же флагами и `--precast-fp16`. Последний заранее переводит веса линейных и свёрточных слоёв Whisper и матрицу словаря декодера в FP16, чтобы убрать их повторное преобразование при декодировании.
+
+Для сравнения памяти запускайте каждый вариант отдельным процессом. `peak_process_rss_mib` включает корпус, загрузку весов и прогрев. `peak_cuda_allocated_mib` показывает пик выделенной PyTorch памяти на выбранном GPU. Для CPU проверяйте `energy_source`: `cpu-tdp` обозначает расчётную оценку, `rapl` — показание аппаратного счётчика.
+
 Квантизация и `torch.compile`, если у модуля остаётся `transcribe`, подставляются в готовый движок:
 
 ```python

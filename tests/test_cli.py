@@ -3,7 +3,7 @@ import json
 import numpy as np
 import pytest
 
-from whisper_realtime.cli import main
+from whisper_realtime.cli import build_engine, build_parser, main
 from tests.support import write_wav
 
 
@@ -11,6 +11,20 @@ def test_help_exits_cleanly():
     with pytest.raises(SystemExit) as caught:
         main(["--help"])
     assert caught.value.code == 0
+
+
+def test_cli_forwards_dynamic_quantization_to_whisper(monkeypatch):
+    calls = []
+
+    def create(name, **kwargs):
+        calls.append((name, kwargs))
+        return object()
+
+    monkeypatch.setattr("whisper_realtime.cli.create_engine", create)
+    args = build_parser().parse_args(["--quantization", "dynamic-int8"])
+    build_engine(args)
+    assert calls[0][0] == "whisper"
+    assert calls[0][1]["quantization"] == "dynamic-int8"
 
 
 def test_cli_runs_a_manifest_through_both_modes(tmp_path, monkeypatch):
@@ -59,3 +73,5 @@ def test_cli_runs_a_manifest_through_both_modes(tmp_path, monkeypatch):
     assert payload["streaming"]["chunks"] == 3
     assert payload["streaming"]["utterances"][0]["hypothesis"] == "hello hello hello"
     assert payload["engine_info"]["kind"] == "fake"
+    assert payload["peak_process_rss_mib"] > 0
+    assert payload["peak_cuda_allocated_mib"] is None

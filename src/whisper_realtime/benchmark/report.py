@@ -38,6 +38,8 @@ DEFINITIONS = {
         "when the kernel does not expose RAPL. Loading and resampling are excluded."
     ),
     "energy_j_per_audio_s": "Total transcription energy divided by total audio duration.",
+    "peak_process_rss_mib": "Peak resident memory of this process through scoring, including data and warmup, in MiB.",
+    "peak_cuda_allocated_mib": "Peak memory allocated by PyTorch on the selected CUDA device in this process, in MiB.",
     "energy_source": "rapl, cpu-tdp, nvml, nvml-power, or unavailable.",
 }
 
@@ -141,6 +143,9 @@ class BenchmarkReport:
     metadata: dict[str, Any] = field(default_factory=dict)
     environment: EnvironmentInfo | None = None
     definitions: dict[str, str] = field(default_factory=lambda: dict(DEFINITIONS))
+
+    peak_process_rss_mib: float | None = None
+    peak_cuda_allocated_mib: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
