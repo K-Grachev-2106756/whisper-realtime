@@ -20,6 +20,7 @@ from whisper_realtime.engines.base import engine_details
 
 # Manufacturer TDP in watts. Used only when RAPL is absent.
 _TDP_W = {
+    "amd ryzen 7 5800x": 105.0,
     "amd ryzen 7 7800x3d": 120.0,
 }
 
@@ -305,7 +306,7 @@ def estimate_cpu_joules(cpu_seconds: float, tdp_w: float, cores: int) -> float:
 def lookup_tdp_w(model_name: str) -> float | None:
     key = " ".join(model_name.lower().split())
     for name, watts in _TDP_W.items():
-        if name in key:
+        if f" {name} " in f" {key} ":
             return watts
     return None
 
