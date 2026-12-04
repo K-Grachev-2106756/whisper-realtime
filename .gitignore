@@ -12,4 +12,5 @@ build/
 !/results/cpu-study/test2620-*.json
 !/results/large-v3/
 !/results/large-v3/test-clean-20pct-*.json
+models/
 .cache/

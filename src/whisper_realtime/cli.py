@@ -15,6 +15,7 @@ from whisper_realtime.data.manifest import load_manifest
 from whisper_realtime.engines import available_engines, create_engine
 from whisper_realtime.engines.openai_whisper import QUANTIZATION_TARGETS
 from whisper_realtime.metrics.text import resolve_normalizer
+from whisper_realtime.openvino_models import DEFAULT_WEIGHT_FORMAT, WEIGHT_FORMATS
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -30,14 +31,34 @@ def build_parser() -> argparse.ArgumentParser:
             "  whisper-bench --mode offline --model base.en --subset other --limit 50\n"
             "  whisper-bench --manifest data/sample.jsonl --mode streaming "
             "--strategy growing-buffer\n"
+            "  whisper-bench --engine openvino --model tiny.en --weight-format int8 "
+            "--limit 20 --output results/tiny-openvino.json\n"
         ),
     )
     parser.add_argument("--engine", default="whisper", choices=available_engines())
     parser.add_argument("--model", default="tiny.en", help="Whisper checkpoint. Default: tiny.en")
+    parser.add_argument(
+        "--weight-format",
+        choices=WEIGHT_FORMATS,
+        default=DEFAULT_WEIGHT_FORMAT,
+        help=(
+            "OpenVINO weight format. Selects models/openvino/<model>-<format> "
+            "produced by whisper-openvino-export. Default: int8."
+        ),
+    )
     parser.add_argument("--device", default="cpu")
-    parser.add_argument("--threads", type=int, default=None, help="torch.set_num_threads value")
+    parser.add_argument(
+        "--threads",
+        type=int,
+        default=None,
+        help="Thread count. Whisper sets torch threads; OpenVINO sets INFERENCE_NUM_THREADS.",
+    )
     parser.add_argument("--language", default="en")
-    parser.add_argument("--fp16", action="store_true", help="Request fp16. CPU runs stay on fp32.")
+    parser.add_argument(
+        "--fp16",
+        action="store_true",
+        help="Request fp16 from openai-whisper. OpenVINO precision is --weight-format.",
+    )
     parser.add_argument(
         "--quantization",
         choices=tuple(QUANTIZATION_TARGETS),
@@ -160,9 +181,10 @@ def main(argv: list[str] | None = None) -> int:
 def build_engine(args: argparse.Namespace):
     """Construct the selected engine.
 
-    The CLI knows how to build the stock Whisper engine. Other registered
-    engines are constructed with no extra arguments; pass a ready object to
-    ``run_benchmark`` when the constructor needs experiment-specific settings.
+    The CLI knows how to build Whisper, faster-whisper, and OpenVINO.
+    Other registered engines are constructed with no extra arguments; pass a
+    ready object to ``run_benchmark`` when the constructor needs
+    experiment-specific settings.
     """
     if args.engine == "whisper":
         return create_engine(
@@ -185,6 +207,17 @@ def build_engine(args: argparse.Namespace):
             num_threads=args.threads, language=args.language, temperature=args.temperature,
             beam_size=args.beam_size, condition_on_previous_text=args.condition_on_previous_text,
             download_root=str(args.download_root) if args.download_root else None,
+        )
+    if args.engine == "openvino":
+        return create_engine(
+            "openvino",
+            model_name=args.model,
+            device=args.device,
+            num_threads=args.threads,
+            language=args.language,
+            temperature=args.temperature,
+            beam_size=args.beam_size,
+            weight_format=args.weight_format,
         )
     return create_engine(args.engine)
 
@@ -250,7 +283,9 @@ def _validate(args: argparse.Namespace) -> None:
 def _default_output(args: argparse.Namespace) -> Path:
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     label = args.model if args.engine == "whisper" else args.engine
-    if args.quantization:
+    if args.engine == "openvino":
+        label = f"{args.model}-{args.weight_format}"
+    elif args.quantization:
         label = f"{label}-{args.quantization}"
     return Path("results") / f"{args.engine}-{label}-{stamp}.json"
 
