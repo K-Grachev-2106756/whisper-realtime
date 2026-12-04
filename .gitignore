@@ -6,6 +6,12 @@ __pycache__/
 *.egg-info/
 dist/
 build/
-results/
+/results/**
+!/results/README_QUANTIZATION.md
+!/results/cpu-study/
+!/results/cpu-study/dev300-*.json
+!/results/cpu-study/test2620-*.json
+!/results/large-v3/
+!/results/large-v3/test-clean-20pct-*.json
 models/
 .cache/

@@ -5,6 +5,8 @@ current ``push`` returns, so the timing matches a single CPU consuming a
 realtime stream. Dataset decoding and resampling happen before the timer.
 """
 
+import resource
+import sys
 import time
 from collections.abc import Callable, Sequence
 from datetime import datetime, timezone
@@ -24,7 +26,7 @@ from whisper_realtime.benchmark.report import (
 )
 from whisper_realtime.data.samples import Utterance
 from whisper_realtime.engines.base import engine_details
-from whisper_realtime.metrics.energy import accelerator, open_energy_meter, sum_energy
+from whisper_realtime.metrics.energy import accelerator, device_name, open_energy_meter, sum_energy
 from whisper_realtime.metrics.scoring import PairScore, score_pair
 from whisper_realtime.metrics.text import resolve_normalizer
 from whisper_realtime.metrics.latency import simulate_sequential_lag
@@ -82,7 +84,19 @@ def run_benchmark(
         engine_info=engine_details(recognizer),
         metadata=dict(metadata or {}),
         environment=collect_environment(),
+        peak_process_rss_mib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        / (1024 ** 2 if sys.platform == "darwin" else 1024),
+        peak_cuda_allocated_mib=_peak_cuda_allocated_mib(recognizer),
     )
+
+
+def _peak_cuda_allocated_mib(recognizer: Any) -> float | None:
+    device = device_name(recognizer)
+    if not device.startswith("cuda") or not getattr(recognizer, "uses_torch_cuda_allocator", False):
+        return None
+    import torch
+
+    return torch.cuda.max_memory_allocated(device) / (1024 ** 2)
 
 
 def _prepare(utterance: Utterance) -> Utterance:
