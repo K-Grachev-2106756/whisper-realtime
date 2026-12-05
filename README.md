@@ -122,6 +122,34 @@ whisper-bench --engine openvino --model tiny.en --weight-format int8 --limit 20 
 
 `--weight-format` — `fp32`, `fp16`, `int8` или `int4`. `--threads` задаёт `INFERENCE_NUM_THREADS`, `--device cpu` запускает плагин OpenVINO `CPU`. На Ryzen 7 7800X3D доступен этот плагин; `GPU` и `NPU` относятся к графике и NPU Intel. Первая секунда тишины в конце экспорта компилирует граф. Повторный бенчмарк берёт кэш из каталога модели. `--no-check` этот прогон пропускает.
 
+## ONNX
+
+Экспорт конвертирует чекпоинт Whisper в ONNX через Optimum. Имя модели то же: `tiny.en`, `base`, `small.en` или полный id `openai/whisper-tiny.en`. По умолчанию граф fp32, каталог `models/onnx/<модель>-<dtype>`. Рядом с графом лежат токенайзер и feature extractor, поэтому прогон больше не ходит на Hub.
+
+```bash
+pip install --upgrade-strategy eager -e ".[onnx]"
+whisper-onnx-export --model tiny.en
+whisper-onnx-export --model base.en --dtype fp16
+```
+
+Если команда `whisper-onnx-export` ещё не видна в окружении, тот же вход: `python -m whisper_realtime.onnx_export`.
+
+Движок `onnx` отдаёт текст через `transcribe`, поэтому метрики, порции и отчёт те же, что у обычного Whisper и у OpenVINO.
+
+```bash
+whisper-bench --engine onnx --model tiny.en --dtype fp32 --device cpu --limit 20 --output results/tiny-onnx.json
+whisper-bench --engine onnx --model tiny.en --dtype fp16 --device cuda --limit 20 --output results/tiny-onnx-cuda.json
+```
+
+`--dtype` — `fp32`, `fp16` или `bf16`. fp16 сначала экспортируется как fp32 и затем сжимается до fp16; `LayerNormalization` остаётся в fp32, иначе ONNX Runtime не открывает граф Whisper. Экспорт пишет три графа: энкодер, декодер и декодер с кэшем ключей. Бенчмарк грузит все три, кэш включён. `--device cpu` берёт `CPUExecutionProvider`, `--device cuda` — `CUDAExecutionProvider`. Короткая фраза дополняется тишиной до 30 секунд, как у обычного Whisper. Фраза длиннее 30 секунд идёт целиком: `generate` режет её на окна сам, хвост не отбрасывается. Extra `onnx` ставит CPU-сборку ONNX Runtime. Для GPU её нужно заменить: пакеты `onnxruntime` и `onnxruntime-gpu` вместе не ставятся.
+
+```bash
+pip uninstall -y onnxruntime
+pip install --upgrade-strategy eager "optimum[onnxruntime-gpu]"
+```
+
+`--threads` задаёт `intra_op_num_threads`. Первая секунда тишины в конце экспорта грузит граф. `--no-check` этот прогон пропускает. `--fp16` на этот движок не действует: точность графа уже выбрана при экспорте.
+
 ## Контракт движка
 
 Раннер зависит от протокола, а не от `whisper.Whisper`.
@@ -169,23 +197,23 @@ report = run_benchmark(engine, data, config)
 
 `model_name` здесь подпись в отчёте. Имеет смысл компилировать `model.encoder` и `model.decoder`: у `transcribe` много питоновского управления, и `torch.compile` всего модуля часто распадается на граф-брейки.
 
-ONNX и `torch.jit.trace` меняют сам вызов. Трассированный энкодер ждёт мел фиксированной формы, это уже другой runtime. Для него пишется новый класс с `transcribe` и, если у декодера есть свой кэш, с `open_stream`. Регистрация:
+Готовый ONNX-рантайм — движок `onnx` из раздела выше. `torch.jit.trace` меняет сам вызов: трассированный энкодер ждёт мел фиксированной формы. Для такого рантайма пишется новый класс с `transcribe` и, если у декодера есть свой кэш, с `open_stream`. Регистрация:
 
 ```python
 from whisper_realtime import register_engine, run_benchmark
 
-@register_engine("onnx")
-class OnnxWhisperEngine:
+@register_engine("traced")
+class TracedWhisperEngine:
     def __init__(self, session):
         self._session = session
-        self.name = "whisper-onnx"
+        self.name = "whisper-traced"
 
     def transcribe(self, samples, sample_rate) -> str:
         ...
         return text
 
     def describe(self) -> dict:
-        return {"kind": "onnx"}
+        return {"kind": "traced"}
 ```
 
 После импорта модуля движок доступен раннеру. Метрики, нарезка порций и отчёт остаются теми же. Для движка внутри репозитория добавьте импорт в `src/whisper_realtime/engines/__init__.py`.

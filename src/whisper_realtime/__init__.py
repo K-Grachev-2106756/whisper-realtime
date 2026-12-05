@@ -7,6 +7,7 @@ from whisper_realtime.data.librispeech import load_librispeech
 from whisper_realtime.data.manifest import load_manifest
 from whisper_realtime.data.samples import Utterance
 from whisper_realtime.engines.base import AsrEngine
+from whisper_realtime.engines.onnx_whisper import OnnxWhisperEngine
 from whisper_realtime.engines.openai_whisper import OpenAIWhisperEngine
 from whisper_realtime.engines.openvino_whisper import OpenVINOWhisperEngine
 from whisper_realtime.engines.registry import create_engine, register_engine
@@ -16,6 +17,7 @@ __all__ = [
     "AsrEngine",
     "BenchmarkConfig",
     "BenchmarkReport",
+    "OnnxWhisperEngine",
     "OpenAIWhisperEngine",
     "OpenVINOWhisperEngine",
     "StreamingAdapter",

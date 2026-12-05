@@ -23,11 +23,18 @@ openvino = [
     "optimum-intel[nncf,openvino]>=1.22",
     "datasets>=2.18,<5.1",
 ]
+# CPU ONNX Runtime. A CUDA run replaces it with optimum[onnxruntime-gpu];
+# onnxruntime and onnxruntime-gpu cannot be installed together.
+onnx = [
+    "optimum[onnxruntime]>=1.24",
+    "transformers>=4.46",
+]
 dev = ["pytest>=8.0"]
 
 [project.scripts]
 whisper-bench = "whisper_realtime.cli:main"
 whisper-openvino-export = "whisper_realtime.openvino_export:main"
+whisper-onnx-export = "whisper_realtime.onnx_export:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

@@ -14,6 +14,7 @@ from whisper_realtime.data.librispeech import LIBRISPEECH_DATASET, load_librispe
 from whisper_realtime.data.manifest import load_manifest
 from whisper_realtime.engines import available_engines, create_engine
 from whisper_realtime.metrics.text import resolve_normalizer
+from whisper_realtime.onnx_models import DEFAULT_ONNX_DTYPE, ONNX_DTYPES
 from whisper_realtime.openvino_models import DEFAULT_WEIGHT_FORMAT, WEIGHT_FORMATS
 
 
@@ -32,6 +33,8 @@ def build_parser() -> argparse.ArgumentParser:
             "--strategy growing-buffer\n"
             "  whisper-bench --engine openvino --model tiny.en --weight-format int8 "
             "--limit 20 --output results/tiny-openvino.json\n"
+            "  whisper-bench --engine onnx --model tiny.en --dtype fp16 --device cuda "
+            "--limit 20 --output results/tiny-onnx.json\n"
         ),
     )
     parser.add_argument("--engine", default="whisper", choices=available_engines())
@@ -45,6 +48,15 @@ def build_parser() -> argparse.ArgumentParser:
             "produced by whisper-openvino-export. Default: int8."
         ),
     )
+    parser.add_argument(
+        "--dtype",
+        choices=ONNX_DTYPES,
+        default=DEFAULT_ONNX_DTYPE,
+        help=(
+            "ONNX graph precision. Selects models/onnx/<model>-<dtype> "
+            "produced by whisper-onnx-export. Default: fp32."
+        ),
+    )
     parser.add_argument("--device", default="cpu")
     parser.add_argument(
         "--threads",
@@ -56,7 +68,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--fp16",
         action="store_true",
-        help="Request fp16 from openai-whisper. OpenVINO precision is --weight-format.",
+        help=(
+            "Request fp16 from openai-whisper. OpenVINO precision is --weight-format. "
+            "ONNX precision is --dtype."
+        ),
     )
     parser.add_argument("--temperature", type=float, default=0.0)
     parser.add_argument("--beam-size", type=int, default=None, help="Default is greedy decoding.")
@@ -172,7 +187,7 @@ def main(argv: list[str] | None = None) -> int:
 def build_engine(args: argparse.Namespace):
     """Construct the selected engine.
 
-    The CLI knows how to build the stock Whisper engine and the OpenVINO engine.
+    The CLI knows how to build the stock Whisper, OpenVINO, and ONNX engines.
     Other registered engines are constructed with no extra arguments; pass a
     ready object to ``run_benchmark`` when the constructor needs
     experiment-specific settings.
@@ -200,6 +215,18 @@ def build_engine(args: argparse.Namespace):
             temperature=args.temperature,
             beam_size=args.beam_size,
             weight_format=args.weight_format,
+        )
+    if args.engine == "onnx":
+        return create_engine(
+            "onnx",
+            model_name=args.model,
+            device=args.device,
+            num_threads=args.threads,
+            language=args.language,
+            temperature=args.temperature,
+            beam_size=args.beam_size,
+            condition_on_previous_text=args.condition_on_previous_text,
+            dtype=args.dtype,
         )
     return create_engine(args.engine)
 
@@ -260,6 +287,8 @@ def _default_output(args: argparse.Namespace) -> Path:
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     if args.engine == "openvino":
         label = f"{args.model}-{args.weight_format}"
+    elif args.engine == "onnx":
+        label = f"{args.model}-{args.dtype}"
     elif args.engine == "whisper":
         label = args.model
     else:
