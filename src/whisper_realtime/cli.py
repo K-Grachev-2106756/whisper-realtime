@@ -13,6 +13,7 @@ from whisper_realtime.benchmark.runner import run_benchmark
 from whisper_realtime.data.librispeech import LIBRISPEECH_DATASET, load_librispeech
 from whisper_realtime.data.manifest import load_manifest
 from whisper_realtime.engines import available_engines, create_engine
+from whisper_realtime.engines.openai_whisper import QUANTIZATION_TARGETS
 from whisper_realtime.metrics.text import resolve_normalizer
 from whisper_realtime.onnx_models import DEFAULT_ONNX_DTYPE, ONNX_DTYPES
 from whisper_realtime.openvino_models import DEFAULT_WEIGHT_FORMAT, WEIGHT_FORMATS
@@ -31,6 +32,10 @@ def build_parser() -> argparse.ArgumentParser:
             "  whisper-bench --mode offline --model base.en --subset other --limit 50\n"
             "  whisper-bench --manifest data/sample.jsonl --mode streaming "
             "--strategy growing-buffer\n"
+            "  whisper-bench --model tiny.en --device cpu --quantization dynamic-int8 "
+            "--limit 20 --output results/tiny-int8.json\n"
+            "  whisper-bench --engine faster-whisper --model tiny.en --compute-type int8 "
+            "--threads 8\n"
             "  whisper-bench --engine openvino --model tiny.en --weight-format int8 "
             "--limit 20 --output results/tiny-openvino.json\n"
             "  whisper-bench --engine onnx --model tiny.en --dtype fp16 --device cuda "
@@ -62,16 +67,35 @@ def build_parser() -> argparse.ArgumentParser:
         "--threads",
         type=int,
         default=None,
-        help="Thread count. Whisper sets torch threads; OpenVINO sets INFERENCE_NUM_THREADS.",
+        help=(
+            "Thread count. Whisper sets torch threads; OpenVINO sets INFERENCE_NUM_THREADS; "
+            "ONNX sets intra_op_num_threads; faster-whisper sets cpu_threads."
+        ),
     )
     parser.add_argument("--language", default="en")
     parser.add_argument(
         "--fp16",
         action="store_true",
         help=(
-            "Request fp16 from openai-whisper. OpenVINO precision is --weight-format. "
-            "ONNX precision is --dtype."
+            "Request fp16 from openai-whisper. CPU runs stay on fp32. "
+            "OpenVINO precision is --weight-format. ONNX precision is --dtype."
         ),
+    )
+    parser.add_argument(
+        "--quantization",
+        choices=tuple(QUANTIZATION_TARGETS),
+        default=None,
+        help="Dynamically quantize Linear layers to INT8. CPU only.",
+    )
+    parser.add_argument(
+        "--precast-fp16",
+        action="store_true",
+        help="Precast CUDA projections, convolutions and token embeddings once. Requires --fp16.",
+    )
+    parser.add_argument(
+        "--compute-type",
+        choices=("float32", "int8"),
+        help="CPU precision for faster-whisper.",
     )
     parser.add_argument("--temperature", type=float, default=0.0)
     parser.add_argument("--beam-size", type=int, default=None, help="Default is greedy decoding.")
@@ -187,10 +211,10 @@ def main(argv: list[str] | None = None) -> int:
 def build_engine(args: argparse.Namespace):
     """Construct the selected engine.
 
-    The CLI knows how to build the stock Whisper, OpenVINO, and ONNX engines.
-    Other registered engines are constructed with no extra arguments; pass a
-    ready object to ``run_benchmark`` when the constructor needs
-    experiment-specific settings.
+    The CLI knows how to build the stock Whisper, OpenVINO, ONNX, and
+    faster-whisper engines. Other registered engines are constructed with no
+    extra arguments; pass a ready object to ``run_benchmark`` when the
+    constructor needs experiment-specific settings.
     """
     if args.engine == "whisper":
         return create_engine(
@@ -200,9 +224,11 @@ def build_engine(args: argparse.Namespace):
             num_threads=args.threads,
             language=args.language,
             fp16=args.fp16,
+            precast_fp16=args.precast_fp16,
             temperature=args.temperature,
             beam_size=args.beam_size,
             condition_on_previous_text=args.condition_on_previous_text,
+            quantization=args.quantization,
             download_root=str(args.download_root) if args.download_root else None,
         )
     if args.engine == "openvino":
@@ -227,6 +253,18 @@ def build_engine(args: argparse.Namespace):
             beam_size=args.beam_size,
             condition_on_previous_text=args.condition_on_previous_text,
             dtype=args.dtype,
+        )
+    if args.engine == "faster-whisper":
+        return create_engine(
+            "faster-whisper",
+            model_name=args.model,
+            compute_type=args.compute_type or "float32",
+            num_threads=args.threads,
+            language=args.language,
+            temperature=args.temperature,
+            beam_size=args.beam_size,
+            condition_on_previous_text=args.condition_on_previous_text,
+            download_root=str(args.download_root) if args.download_root else None,
         )
     return create_engine(args.engine)
 
@@ -267,6 +305,16 @@ def _load_corpus(args: argparse.Namespace):
 
 
 def _validate(args: argparse.Namespace) -> None:
+    if args.compute_type and args.engine != "faster-whisper":
+        raise SystemExit("--compute-type requires --engine faster-whisper")
+    if args.engine == "faster-whisper" and (
+        args.device != "cpu" or args.quantization or args.fp16 or args.precast_fp16
+    ):
+        raise SystemExit(
+            "faster-whisper CPU comparisons use --device cpu and --compute-type float32 or int8"
+        )
+    if args.precast_fp16 and (not args.fp16 or not args.device.startswith("cuda")):
+        raise SystemExit("--precast-fp16 requires --device cuda and --fp16")
     if args.limit is not None and args.limit < 0:
         raise SystemExit("--limit must be >= 0")
     if args.chunk_s <= 0:
@@ -289,10 +337,14 @@ def _default_output(args: argparse.Namespace) -> Path:
         label = f"{args.model}-{args.weight_format}"
     elif args.engine == "onnx":
         label = f"{args.model}-{args.dtype}"
+    elif args.engine == "faster-whisper":
+        label = f"{args.model}-{args.compute_type or 'float32'}"
     elif args.engine == "whisper":
         label = args.model
     else:
         label = args.engine
+    if args.quantization:
+        label = f"{label}-{args.quantization}"
     return Path("results") / f"{args.engine}-{label}-{stamp}.json"
 
 

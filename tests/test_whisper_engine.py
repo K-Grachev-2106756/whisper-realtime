@@ -34,6 +34,109 @@ def test_injected_model_keeps_the_cpu_benchmark_defaults():
     assert engine.describe()["model"] == "tiny.en"
 
 
+@pytest.mark.parametrize("target", ["dynamic-int8", "encoder-int8", "decoder-int8"])
+def test_dynamic_int8_quantizes_linear_layers_once(monkeypatch, target):
+    import contextlib
+    import sys
+    import types
+
+    class Parameter:
+        device = "cpu"
+        dtype = "float32"
+
+        def copy_(self, other):
+            return self
+
+    class Linear:
+        def __init__(self, in_features=2, out_features=2, bias=True, device=None, dtype=None):
+            self.in_features = in_features
+            self.out_features = out_features
+            self.weight = Parameter()
+            self.bias = Parameter() if bias else None
+            self.training = True
+
+        def named_children(self):
+            return []
+
+    class WhisperLinear(Linear):
+        pass
+
+    class DynamicLinear:
+        pass
+
+    class QuantizableModel(FakeModel):
+        def __init__(self):
+            super().__init__()
+            self.linear = WhisperLinear()
+
+        def modules(self):
+            return [self, self.linear]
+
+        def named_children(self):
+            return [("linear", self.linear)]
+
+    calls = []
+
+    def quantize_dynamic(model, layers, *, dtype, inplace):
+        assert type(model.linear) is Linear
+        calls.append((model, layers, dtype, inplace))
+        model.linear = DynamicLinear()
+        return model
+
+    torch_mod = types.ModuleType("torch")
+    torch_mod.ao = types.SimpleNamespace(
+        nn=types.SimpleNamespace(
+            quantized=types.SimpleNamespace(
+                dynamic=types.SimpleNamespace(Linear=DynamicLinear)
+            )
+        ),
+        quantization=types.SimpleNamespace(quantize_dynamic=quantize_dynamic),
+    )
+    torch_mod.nn = types.SimpleNamespace(Linear=Linear)
+    torch_mod.qint8 = object()
+    torch_mod.cuda = types.SimpleNamespace(is_available=lambda: False)
+    torch_mod.no_grad = contextlib.nullcontext
+    monkeypatch.setitem(sys.modules, "torch", torch_mod)
+    whisper_model_mod = types.ModuleType("whisper.model")
+    whisper_model_mod.Linear = WhisperLinear
+    monkeypatch.setitem(sys.modules, "whisper", types.ModuleType("whisper"))
+    monkeypatch.setitem(sys.modules, "whisper.model", whisper_model_mod)
+
+    model = QuantizableModel()
+    if target == "dynamic-int8":
+        selected = model
+    else:
+        model.encoder = QuantizableModel()
+        model.decoder = QuantizableModel()
+        selected = getattr(model, target.split("-")[0])
+    engine = OpenAIWhisperEngine(
+        model=model,
+        model_name="tiny.en",
+        quantization=target,
+    )
+    audio = np.zeros(16, dtype=np.float32)
+    assert engine.transcribe(audio, 16_000) == "Hello there"
+    assert engine.transcribe(audio, 16_000) == "Hello there"
+    assert calls == [(selected, {Linear}, torch_mod.qint8, True)]
+    assert isinstance(selected.linear, DynamicLinear)
+    if target != "dynamic-int8":
+        other = model.decoder if selected is model.encoder else model.encoder
+        assert isinstance(other.linear, WhisperLinear)
+    assert engine.name == f"whisper-tiny.en-cpu-{target}"
+    assert engine.describe()["quantization"] == target
+    assert engine.describe()["quantized_linear_layers"] == 1
+
+
+def test_dynamic_int8_requires_cpu():
+    with pytest.raises(ValueError, match="only on CPU"):
+        OpenAIWhisperEngine(device="cuda", quantization="dynamic-int8")
+
+
+def test_unknown_quantization_is_rejected():
+    with pytest.raises(ValueError, match="quantization"):
+        OpenAIWhisperEngine(quantization="static-int8")
+
+
 def test_transcribe_options_override_defaults():
     model = FakeModel()
     engine = OpenAIWhisperEngine(
@@ -143,3 +246,10 @@ def test_cuda_device_prepares_the_runtime_before_transcribe(monkeypatch):
     engine = OpenAIWhisperEngine(model=FakeModel(), model_name="tiny.en", device="cuda")
     assert engine.transcribe(np.zeros(16, dtype=np.float32), 16_000) == "Hello there"
     assert calls == ["prep"]
+
+
+def test_precast_requires_fp16_cuda():
+    with pytest.raises(ValueError, match="requires CUDA"):
+        OpenAIWhisperEngine(device="cpu", fp16=True, precast_fp16=True)
+    with pytest.raises(ValueError, match="requires CUDA"):
+        OpenAIWhisperEngine(device="cuda", precast_fp16=True)

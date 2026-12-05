@@ -65,6 +65,8 @@ def test_power_integral_and_tdp_estimate():
     assert integrate_power_j(10.0, 30.0, 2.0) == pytest.approx(40.0)
     assert estimate_cpu_joules(4.0, 120.0, 8) == pytest.approx(60.0)
     assert lookup_tdp_w("AMD Ryzen 7 7800X3D 8-Core Processor") == 120.0
+    assert lookup_tdp_w("AMD Ryzen 7 5800X 8-Core Processor") == 105.0
+    assert lookup_tdp_w("AMD Ryzen 7 5800XT 8-Core Processor") is None
     assert lookup_tdp_w("unknown") is None
 
 

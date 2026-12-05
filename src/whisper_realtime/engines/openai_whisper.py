@@ -5,8 +5,9 @@ spectrogram padded with silence to 30 seconds and runs the encoder on that
 window, including when the portion itself is much shorter. Chunk latency has
 to be read with that padding in mind.
 
-Quantized or ``torch.compile``'d Whisper modules that still expose
-``transcribe`` are injected with ``model=``. ONNX and ``jit.trace`` replace
+``quantization="dynamic-int8"`` converts Linear layers to dynamic INT8 on CPU.
+Other quantized or ``torch.compile``'d Whisper modules that still expose
+``transcribe`` can be injected with ``model=``. ONNX and ``jit.trace`` replace
 the call path and need their own ``AsrEngine``.
 """
 
@@ -21,9 +22,14 @@ from whisper_realtime.cuda_runtime import prepare_cuda_runtime
 from whisper_realtime.engines.registry import register_engine
 
 
+QUANTIZATION_TARGETS = {"dynamic-int8": None, "encoder-int8": "encoder", "decoder-int8": "decoder"}
+
+
 @register_engine("whisper")
 class OpenAIWhisperEngine:
     """CPU-first Whisper engine. Decoding defaults are greedy and English."""
+
+    uses_torch_cuda_allocator = True
 
     def __init__(
         self,
@@ -39,12 +45,22 @@ class OpenAIWhisperEngine:
         temperature: float = 0.0,
         condition_on_previous_text: bool = False,
         beam_size: int | None = None,
+        quantization: str | None = None,
         transcribe_options: dict[str, Any] | None = None,
+        precast_fp16: bool = False,
     ) -> None:
         if not model_name:
             raise ValueError("model_name must be a non-empty label")
         if not device:
             raise ValueError("device must be a non-empty string")
+        if quantization is not None and quantization not in QUANTIZATION_TARGETS:
+            raise ValueError(f"unknown quantization {quantization!r}. Choose from {tuple(QUANTIZATION_TARGETS)}")
+        if quantization is not None and not str(device).startswith("cpu"):
+            raise ValueError("dynamic INT8 quantization is supported only on CPU")
+        if precast_fp16 and (not str(device).startswith("cuda") or not fp16):
+            raise ValueError("precast_fp16 requires CUDA with fp16 enabled")
+        if precast_fp16 and transcribe_options and transcribe_options.get("fp16", True) is not True:
+            raise ValueError("precast_fp16 requires fp16 decoding")
         if temperature < 0:
             raise ValueError("temperature must be >= 0")
         if beam_size is not None and beam_size < 1:
@@ -58,16 +74,23 @@ class OpenAIWhisperEngine:
         self.language = language
         self.task = task
         self.fp16 = fp16
+        self.precast_fp16 = precast_fp16
+        self._precast_ready = False
         self.temperature = temperature
         self.condition_on_previous_text = condition_on_previous_text
         self.beam_size = beam_size
+        self.quantization = quantization
         self.transcribe_options = dict(transcribe_options or {})
         self._model = model
         self._threads_ready = False
+        self._quantized_layers = 0
 
     @property
     def name(self) -> str:
-        return f"whisper-{self.model_name}-{self.device}"
+        suffix = f"-{self.quantization}" if self.quantization else ""
+        if self.precast_fp16:
+            suffix = "-precast-fp16"
+        return f"whisper-{self.model_name}-{self.device}{suffix}"
 
     def describe(self) -> dict[str, Any]:
         return {
@@ -80,7 +103,10 @@ class OpenAIWhisperEngine:
             "temperature": self.temperature,
             "condition_on_previous_text": self.condition_on_previous_text,
             "beam_size": self.beam_size,
+            "quantization": self.quantization,
+            "quantized_linear_layers": self._quantized_layers,
             "num_threads": self.num_threads,
+            "precast_fp16": self.precast_fp16,
             "transcribe_options": dict(self.transcribe_options),
         }
 
@@ -124,21 +150,79 @@ class OpenAIWhisperEngine:
 
             torch.set_num_threads(self.num_threads)
             self._threads_ready = True
-        if self._model is not None:
-            return self._model
-        try:
-            import whisper
-        except ImportError as exc:
-            raise ImportError(
-                "openai-whisper is not installed. Install the whisper extra: "
-                "pip install -e '.[whisper]'"
-            ) from exc
-        self._model = whisper.load_model(
-            self.model_name,
-            device=self.device,
-            download_root=self.download_root,
-        )
+        if self._model is None:
+            try:
+                import whisper
+            except ImportError as exc:
+                raise ImportError(
+                    "openai-whisper is not installed. Install the whisper extra: "
+                    "pip install -e '.[whisper]'"
+                ) from exc
+            self._model = whisper.load_model(
+                self.model_name,
+                device=self.device,
+                download_root=self.download_root,
+            )
+        if self.precast_fp16 and not self._precast_ready:
+            from whisper.model import Conv1d, Linear
+
+            # Whisper normally casts these weights on every forward pass.
+            for module in self._model.modules():
+                if isinstance(module, (Linear, Conv1d)):
+                    module.half()
+            # The decoder also uses the embedding matrix as its output projection
+            # and otherwise converts the entire vocabulary matrix for every token.
+            self._model.decoder.token_embedding.half()
+            self._precast_ready = True
+        if self.quantization is not None and not self._quantized_layers:
+            import torch
+            from whisper.model import Linear as WhisperLinear
+
+            target_name = QUANTIZATION_TARGETS[self.quantization]
+            target = getattr(self._model, target_name) if target_name else self._model
+            linear_modules = [
+                module
+                for module in target.modules()
+                if isinstance(module, torch.nn.Linear)
+            ]
+            if not linear_modules:
+                raise RuntimeError("dynamic INT8 quantization found no Linear layers")
+            for parent in target.modules():
+                for name, child in parent.named_children():
+                    if type(child) is WhisperLinear:
+                        setattr(parent, name, _as_torch_linear(child, torch))
+            quantized_linear = torch.ao.nn.quantized.dynamic.Linear
+            torch.ao.quantization.quantize_dynamic(
+                target,
+                {torch.nn.Linear},
+                dtype=torch.qint8,
+                inplace=True,
+            )
+            converted = sum(
+                isinstance(module, quantized_linear) for module in target.modules()
+            )
+            if converted != len(linear_modules):
+                raise RuntimeError(
+                    f"dynamic INT8 quantization converted {converted}/{len(linear_modules)} Linear layers"
+                )
+            self._quantized_layers = converted
         return self._model
+
+
+def _as_torch_linear(module: Any, torch: Any) -> Any:
+    replacement = torch.nn.Linear(
+        module.in_features,
+        module.out_features,
+        bias=module.bias is not None,
+        device=module.weight.device,
+        dtype=module.weight.dtype,
+    )
+    with torch.no_grad():
+        replacement.weight.copy_(module.weight)
+        if module.bias is not None:
+            replacement.bias.copy_(module.bias)
+    replacement.training = module.training
+    return replacement
 
 
 @contextmanager
