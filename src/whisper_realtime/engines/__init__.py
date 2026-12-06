@@ -10,6 +10,7 @@ from whisper_realtime.engines.faster_whisper import FasterWhisperEngine
 from whisper_realtime.engines.onnx_whisper import OnnxWhisperEngine
 from whisper_realtime.engines.openai_whisper import OpenAIWhisperEngine
 from whisper_realtime.engines.openvino_whisper import OpenVINOWhisperEngine
+from whisper_realtime.engines.quant_whisper import QuantizationWhisperEngine
 from whisper_realtime.engines.registry import available_engines, create_engine, register_engine
 
 __all__ = [
@@ -18,6 +19,7 @@ __all__ = [
     "OnnxWhisperEngine",
     "OpenAIWhisperEngine",
     "OpenVINOWhisperEngine",
+    "QuantizationWhisperEngine",
     "available_engines",
     "create_engine",
     "register_engine",

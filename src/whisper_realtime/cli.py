@@ -17,6 +17,7 @@ from whisper_realtime.engines.openai_whisper import QUANTIZATION_TARGETS
 from whisper_realtime.metrics.text import resolve_normalizer
 from whisper_realtime.onnx_models import DEFAULT_ONNX_DTYPE, ONNX_DTYPES
 from whisper_realtime.openvino_models import DEFAULT_WEIGHT_FORMAT, WEIGHT_FORMATS
+from whisper_realtime.quant_models import DEFAULT_QUANT_SCHEME, QUANT_SCHEMES
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -40,6 +41,8 @@ def build_parser() -> argparse.ArgumentParser:
             "--limit 20 --output results/tiny-openvino.json\n"
             "  whisper-bench --engine onnx --model tiny.en --dtype fp16 --device cuda "
             "--limit 20 --output results/tiny-onnx.json\n"
+            "  whisper-bench --engine quantization --model tiny.en --quantization static-int4 "
+            "--dtype fp16 --device cuda --limit 20 --output results/tiny-int4-cuda.json\n"
         ),
     )
     parser.add_argument("--engine", default="whisper", choices=available_engines())
@@ -58,8 +61,9 @@ def build_parser() -> argparse.ArgumentParser:
         choices=ONNX_DTYPES,
         default=DEFAULT_ONNX_DTYPE,
         help=(
-            "ONNX graph precision. Selects models/onnx/<model>-<dtype> "
-            "produced by whisper-onnx-export. Default: fp32."
+            "Floating-point width. ONNX selects models/onnx/<model>-<dtype> "
+            "produced by whisper-onnx-export. quantization runs the floating-point "
+            "part of Whisper at this width; fp16 requires CUDA. Default: fp32."
         ),
     )
     parser.add_argument("--device", default="cpu")
@@ -68,8 +72,9 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help=(
-            "Thread count. Whisper sets torch threads; OpenVINO sets INFERENCE_NUM_THREADS; "
-            "ONNX sets intra_op_num_threads; faster-whisper sets cpu_threads."
+            "Thread count. Whisper and the quantization engine set torch threads; "
+            "OpenVINO sets INFERENCE_NUM_THREADS; ONNX sets intra_op_num_threads; "
+            "faster-whisper sets cpu_threads."
         ),
     )
     parser.add_argument("--language", default="en")
@@ -78,14 +83,20 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "Request fp16 from openai-whisper. CPU runs stay on fp32. "
-            "OpenVINO precision is --weight-format. ONNX precision is --dtype."
+            "OpenVINO precision is --weight-format. ONNX and quantization use --dtype."
         ),
     )
     parser.add_argument(
         "--quantization",
-        choices=tuple(QUANTIZATION_TARGETS),
+        choices=tuple(QUANTIZATION_TARGETS) + QUANT_SCHEMES,
         default=None,
-        help="Dynamically quantize Linear layers to INT8. CPU only.",
+        help=(
+            "INT4 or INT8 linear layers. whisper: dynamic-int8, encoder-int8, decoder-int8, "
+            "applied when the model loads and only on CPU. quantization: static-int8, "
+            "static-int4, encoder-static-int8, encoder-static-int4, decoder-static-int8, "
+            "decoder-static-int4, loaded from whisper-quant-export on CPU or CUDA. "
+            "Default for --engine quantization: static-int8."
+        ),
     )
     parser.add_argument(
         "--precast-fp16",
@@ -254,6 +265,20 @@ def build_engine(args: argparse.Namespace):
             condition_on_previous_text=args.condition_on_previous_text,
             dtype=args.dtype,
         )
+    if args.engine == "quantization":
+        return create_engine(
+            "quantization",
+            model_name=args.model,
+            device=args.device,
+            num_threads=args.threads,
+            language=args.language,
+            temperature=args.temperature,
+            beam_size=args.beam_size,
+            condition_on_previous_text=args.condition_on_previous_text,
+            quantization=args.quantization or DEFAULT_QUANT_SCHEME,
+            fp16=args.fp16 or args.dtype == "fp16",
+            download_root=str(args.download_root) if args.download_root else None,
+        )
     if args.engine == "faster-whisper":
         return create_engine(
             "faster-whisper",
@@ -307,6 +332,28 @@ def _load_corpus(args: argparse.Namespace):
 def _validate(args: argparse.Namespace) -> None:
     if args.compute_type and args.engine != "faster-whisper":
         raise SystemExit("--compute-type requires --engine faster-whisper")
+    if args.engine == "whisper" and args.quantization in QUANT_SCHEMES:
+        raise SystemExit(
+            f"{args.quantization} is a saved model. "
+            "Run whisper-quant-export, then whisper-bench --engine quantization."
+        )
+    if args.engine == "quantization":
+        scheme = args.quantization or DEFAULT_QUANT_SCHEME
+        if scheme not in QUANT_SCHEMES:
+            known = ", ".join(QUANT_SCHEMES)
+            raise SystemExit(
+                "--engine quantization loads a whisper-quant-export directory. "
+                f"Choose --quantization from {known}."
+            )
+        device = str(args.device).strip().lower()
+        if not (device == "cpu" or device.startswith("cuda")):
+            raise SystemExit("--engine quantization supports cpu and cuda")
+        if args.dtype == "bf16":
+            raise SystemExit("--dtype bf16 is not used by --engine quantization. Choose fp32 or fp16.")
+        if (args.fp16 or args.dtype == "fp16") and not device.startswith("cuda"):
+            raise SystemExit("--dtype fp16 with --engine quantization requires --device cuda")
+        if args.precast_fp16:
+            raise SystemExit("--precast-fp16 does not apply to --engine quantization")
     if args.engine == "faster-whisper" and (
         args.device != "cpu" or args.quantization or args.fp16 or args.precast_fp16
     ):
@@ -339,11 +386,13 @@ def _default_output(args: argparse.Namespace) -> Path:
         label = f"{args.model}-{args.dtype}"
     elif args.engine == "faster-whisper":
         label = f"{args.model}-{args.compute_type or 'float32'}"
+    elif args.engine == "quantization":
+        label = f"{args.model}-{args.quantization or DEFAULT_QUANT_SCHEME}"
     elif args.engine == "whisper":
         label = args.model
     else:
         label = args.engine
-    if args.quantization:
+    if args.quantization and args.engine != "quantization":
         label = f"{label}-{args.quantization}"
     return Path("results") / f"{args.engine}-{label}-{stamp}.json"
 

@@ -36,6 +36,7 @@ dev = ["pytest>=8.0"]
 whisper-bench = "whisper_realtime.cli:main"
 whisper-openvino-export = "whisper_realtime.openvino_export:main"
 whisper-onnx-export = "whisper_realtime.onnx_export:main"
+whisper-quant-export = "whisper_realtime.quant_export:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

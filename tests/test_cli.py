@@ -129,6 +129,93 @@ def test_help_exits_cleanly():
     assert caught.value.code == 0
 
 
+def test_quantization_engine_receives_benchmark_options(tmp_path, monkeypatch):
+    write_wav(tmp_path / "a.wav", np.zeros(16_000, dtype=np.float32))
+    manifest = tmp_path / "data.jsonl"
+    manifest.write_text(
+        json.dumps({"id": "a", "audio": "a.wav", "text": "hello"}) + "\n",
+        encoding="utf-8",
+    )
+    seen = {}
+
+    class Fake:
+        name = "quantization-fake"
+
+        def transcribe(self, samples, sample_rate):
+            return "hello"
+
+        def describe(self):
+            return {"kind": "quantization"}
+
+    def capture(name, **kwargs):
+        seen["name"] = name
+        seen["kwargs"] = kwargs
+        return Fake()
+
+    monkeypatch.setattr("whisper_realtime.cli.create_engine", capture)
+    exit_code = main(
+        [
+            "--engine",
+            "quantization",
+            "--model",
+            "base.en",
+            "--quantization",
+            "encoder-static-int8",
+            "--threads",
+            "4",
+            "--beam-size",
+            "2",
+            "--manifest",
+            str(manifest),
+            "--output",
+            str(tmp_path / "out.json"),
+            "--mode",
+            "offline",
+            "--no-warmup",
+            "--quiet",
+        ]
+    )
+    assert exit_code == 0
+    assert seen["name"] == "quantization"
+    assert seen["kwargs"]["model_name"] == "base.en"
+    assert seen["kwargs"]["quantization"] == "encoder-static-int8"
+    assert seen["kwargs"]["num_threads"] == 4
+    assert seen["kwargs"]["beam_size"] == 2
+    assert seen["kwargs"]["device"] == "cpu"
+
+
+def test_static_quantization_is_not_run_inside_the_whisper_engine():
+    with pytest.raises(SystemExit, match="whisper-quant-export"):
+        main(["--quantization", "static-int8"])
+
+
+def test_quantization_engine_rejects_dynamic_int8_and_fp16_on_cpu():
+    with pytest.raises(SystemExit, match="static-int8"):
+        main(["--engine", "quantization", "--quantization", "dynamic-int8"])
+    with pytest.raises(SystemExit, match="cuda"):
+        main(["--engine", "quantization", "--fp16"])
+    with pytest.raises(SystemExit, match="cuda"):
+        main(["--engine", "quantization", "--dtype", "fp16"])
+    with pytest.raises(SystemExit, match="bf16"):
+        main(["--engine", "quantization", "--device", "cuda", "--dtype", "bf16"])
+
+
+def test_quantization_dtype_fp16_is_forwarded(monkeypatch):
+    calls = []
+
+    def create(name, **kwargs):
+        calls.append((name, kwargs))
+        return object()
+
+    monkeypatch.setattr("whisper_realtime.cli.create_engine", create)
+    args = build_parser().parse_args(
+        ["--engine", "quantization", "--device", "cuda", "--dtype", "fp16", "--quantization", "static-int8"]
+    )
+    build_engine(args)
+    assert calls[0][0] == "quantization"
+    assert calls[0][1]["fp16"] is True
+
+
 def test_cli_forwards_dynamic_quantization_to_whisper(monkeypatch):
     calls = []
 

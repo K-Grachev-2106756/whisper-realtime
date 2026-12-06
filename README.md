@@ -193,6 +193,17 @@ whisper-bench --model tiny.en --device cpu --quantization dynamic-int8 --limit 2
 
 Для частичной квантизации используйте `--quantization encoder-int8` или `--quantization decoder-int8`. Отчёт записывает число переведённых слоёв в `engine_info.quantized_linear_layers`. Для сравнения числа потоков меняйте `--threads`, оставляя модель, набор записей и настройки декодирования одинаковыми.
 
+## Статическая INT4/INT8-квантизация
+
+Экспорт прогоняет fp32 Whisper по калибровочному сплиту и пишет веса линейных слоёв в INT8 или INT4: `models/quant/<модель>-<схема>`. Бенчмарк читает каталог движком `quantization` на CPU или CUDA и калибровку не повторяет. Сплит калибровки попадает в `engine_info.calibration`.
+
+```bash
+whisper-quant-export --model tiny.en --quantization static-int4 --subset clean --split validation --limit 20
+whisper-bench --engine quantization --model tiny.en --quantization static-int4 --dtype fp16 --device cuda --subset clean --split test --limit 20 --output results/tiny-int4-cuda.json
+```
+
+`--quantization` — `static-int8`, `static-int4`, и те же ширины только для энкодера или декодера: `encoder-static-int8`, `encoder-static-int4`, `decoder-static-int8`, `decoder-static-int4`. По умолчанию `static-int8`, сплит калибровки `validation`. `--device cuda` гоняет матрицы квантованных слоёв на GPU. `--dtype fp16` на CUDA считает плавающую часть Whisper в fp16, как у ONNX; без этого флага она остаётся fp32. На CPU доступен только `--dtype fp32`. Если `whisper-quant-export` ещё не видна в окружении, тот же вход: `python -m whisper_realtime.quant_export`.
+
 Для сравнения с CTranslate2 установите `pip install -e ".[whisper,data,faster]"`. Запуск на CPU с жадным декодированием:
 
 ```bash
