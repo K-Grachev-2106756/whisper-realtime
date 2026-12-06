@@ -16,7 +16,10 @@ def main():
     parser.add_argument("audio", type=Path)
     parser.add_argument("--model", default="large-v3")
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
-    parser.add_argument("--quantization", choices=("dynamic-int8", "static-int8", "static-int4"))
+    parser.add_argument(
+        "--quantization",
+        choices=("dynamic-int8", "encoder-int8", "decoder-int8", "static-int8", "static-int4"),
+    )
     parser.add_argument("--model-dir", type=Path, help="Precalibrated static weights")
     parser.add_argument("--precast-fp16", action="store_true", help="Precast stock CUDA FP16 weights once")
     parser.add_argument("--threads", type=int, default=8)
