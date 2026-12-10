@@ -2,7 +2,7 @@
 
 The export writes ``models/onnx/<checkpoint>-<dtype>``. The engine reads that
 directory, so ``whisper-bench --engine onnx --model tiny.en`` finds the graph
-that ``whisper-onnx-export --model tiny.en`` produced.
+that ``whisper-export --model tiny.en --steps onnx`` produced.
 """
 
 import json
@@ -99,5 +99,5 @@ def resolve_model_dir(
     checkpoint = checkpoint_name(model)
     raise FileNotFoundError(
         f"ONNX model not found at {path}. Export it with "
-        f"whisper-onnx-export --model {checkpoint} --dtype {dtype}"
+        f"whisper-export --model {checkpoint} --steps onnx-{dtype}"
     )

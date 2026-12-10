@@ -1,8 +1,8 @@
-"""Names and directories shared by the INT4/INT8 export and its engine.
+"""Names and directories shared by TorchAO INT4/INT8 exports and the engine.
 
 The export writes ``models/quant/<checkpoint>-<scheme>``. The engine reads that
-directory, so ``whisper-bench --engine quantization --model tiny.en`` finds the
-weights that ``whisper-quant-export --model tiny.en`` produced.
+directory, so ``whisper-bench --engine torch --model tiny.en`` finds the
+weights that ``whisper-export --model tiny.en --steps torch-int8`` produced.
 """
 
 import json
@@ -119,5 +119,5 @@ def resolve_model_dir(
     checkpoint = checkpoint_name(model)
     raise FileNotFoundError(
         f"quantized model not found at {path}. Export it with "
-        f"whisper-quant-export --model {checkpoint} --quantization {scheme}"
+        f"whisper-export --model {checkpoint} --steps torch-{scheme}"
     )

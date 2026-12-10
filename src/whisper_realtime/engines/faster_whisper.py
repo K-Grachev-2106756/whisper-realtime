@@ -8,7 +8,7 @@ from whisper_realtime.audio import TARGET_SAMPLE_RATE
 from whisper_realtime.engines.registry import register_engine
 
 
-@register_engine("faster-whisper")
+@register_engine("ctranslate2")
 class FasterWhisperEngine:
     def __init__(
         self, model_name: str = "tiny.en", *, compute_type: str = "float32",
@@ -20,7 +20,7 @@ class FasterWhisperEngine:
             raise ValueError("CPU compute_type must be float32 or int8")
         if num_threads is not None and num_threads < 1:
             raise ValueError("num_threads must be positive")
-        self.name = f"faster-whisper-{model_name}-cpu-{compute_type}"
+        self.name = f"ctranslate2-{model_name}-cpu-{compute_type}"
         self.device = "cpu"
         self.model_name = model_name
         self.compute_type = compute_type
@@ -34,7 +34,7 @@ class FasterWhisperEngine:
 
     def describe(self) -> dict:
         details = dict(
-            kind="faster-whisper", model=self.model_name, device=self.device,
+            kind="ctranslate2", model=self.model_name, device=self.device,
             compute_type=self.compute_type, num_threads=self.num_threads, **self.options,
         )
         if self._model is not None:
@@ -45,7 +45,7 @@ class FasterWhisperEngine:
 
     def transcribe(self, samples: np.ndarray, sample_rate: int) -> str:
         if sample_rate != TARGET_SAMPLE_RATE or samples.ndim != 1:
-            raise ValueError("faster-whisper expects mono 16000 Hz audio")
+            raise ValueError("ctranslate2 expects mono 16000 Hz audio")
         if samples.size == 0:
             return ""
         if self._model is None:

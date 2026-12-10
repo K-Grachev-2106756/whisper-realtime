@@ -17,6 +17,7 @@ from typing import Any
 
 import numpy as np
 
+from whisper_realtime import static_quant
 from whisper_realtime.audio import TARGET_SAMPLE_RATE
 from whisper_realtime.cuda_runtime import prepare_cuda_runtime
 from whisper_realtime.engines.registry import register_engine
@@ -48,6 +49,7 @@ class OpenAIWhisperEngine:
         quantization: str | None = None,
         transcribe_options: dict[str, Any] | None = None,
         precast_fp16: bool = False,
+        compile_encoder: bool = False,
     ) -> None:
         if not model_name:
             raise ValueError("model_name must be a non-empty label")
@@ -76,6 +78,8 @@ class OpenAIWhisperEngine:
         self.fp16 = fp16
         self.precast_fp16 = precast_fp16
         self._precast_ready = False
+        self.compile_encoder = bool(compile_encoder)
+        self._compiled_encoder = False
         self.temperature = temperature
         self.condition_on_previous_text = condition_on_previous_text
         self.beam_size = beam_size
@@ -90,6 +94,8 @@ class OpenAIWhisperEngine:
         suffix = f"-{self.quantization}" if self.quantization else ""
         if self.precast_fp16:
             suffix = "-precast-fp16"
+        if self.compile_encoder:
+            suffix = f"{suffix}-compiled"
         return f"whisper-{self.model_name}-{self.device}{suffix}"
 
     def describe(self) -> dict[str, Any]:
@@ -107,6 +113,7 @@ class OpenAIWhisperEngine:
             "quantized_linear_layers": self._quantized_layers,
             "num_threads": self.num_threads,
             "precast_fp16": self.precast_fp16,
+            "compile_encoder": self.compile_encoder,
             "transcribe_options": dict(self.transcribe_options),
         }
 
@@ -206,6 +213,9 @@ class OpenAIWhisperEngine:
                     f"dynamic INT8 quantization converted {converted}/{len(linear_modules)} Linear layers"
                 )
             self._quantized_layers = converted
+        if self.compile_encoder and not self._compiled_encoder:
+            static_quant.compile_quantized_encoder(self._model)
+            self._compiled_encoder = True
         return self._model
 
 

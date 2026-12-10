@@ -6,7 +6,6 @@ engine already knows how to load. A one-second silence clip then goes through
 that engine, so a failed IR is reported before a benchmark run.
 """
 
-import argparse
 import importlib
 import sys
 from pathlib import Path
@@ -16,70 +15,11 @@ import numpy as np
 from whisper_realtime.audio import TARGET_SAMPLE_RATE
 from whisper_realtime.openvino_models import (
     DEFAULT_WEIGHT_FORMAT,
-    WEIGHT_FORMATS,
     check_weight_format,
     default_export_dir,
     huggingface_repo,
     write_export_meta,
 )
-
-
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="whisper-openvino-export",
-        description="Convert a Whisper checkpoint to OpenVINO IR and compress its weights.",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=(
-            "examples:\n"
-            "  whisper-openvino-export --model tiny.en\n"
-            "  whisper-openvino-export --model base.en --weight-format fp16\n"
-            "  whisper-openvino-export --model openai/whisper-small --weight-format int8\n"
-        ),
-    )
-    parser.add_argument(
-        "--model",
-        default="tiny.en",
-        help=(
-            "Whisper size (tiny, tiny.en, base, base.en, small, small.en, "
-            "medium, medium.en, large-v3, turbo) or a Hugging Face repo id. "
-            "Default: tiny.en"
-        ),
-    )
-    parser.add_argument(
-        "--weight-format",
-        choices=WEIGHT_FORMATS,
-        default=DEFAULT_WEIGHT_FORMAT,
-        help="Weight compression applied while the graph is converted. Default: int8.",
-    )
-    parser.add_argument(
-        "--output",
-        type=Path,
-        default=None,
-        help="IR directory. Default: models/openvino/<model>-<weight-format>.",
-    )
-    parser.add_argument(
-        "--force",
-        action="store_true",
-        help="Replace an existing export directory.",
-    )
-    parser.add_argument(
-        "--check",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Compile the IR and transcribe one second of silence. Default: on.",
-    )
-    parser.add_argument(
-        "--device",
-        default="cpu",
-        help="OpenVINO device used by the check. Default: cpu.",
-    )
-    parser.add_argument(
-        "--threads",
-        type=int,
-        default=None,
-        help="INFERENCE_NUM_THREADS for the check.",
-    )
-    return parser
 
 
 def optimum_export_args(repo: str, output: Path, weight_format: str) -> list[str]:
@@ -194,27 +134,6 @@ def export_model(
     return destination
 
 
-def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
-    if args.threads is not None and args.threads < 1:
-        raise SystemExit("--threads must be >= 1")
-    destination = export_model(
-        args.model,
-        weight_format=args.weight_format,
-        output=args.output,
-        force=args.force,
-        check=args.check,
-        device=args.device,
-        num_threads=args.threads,
-    )
-    print(f"model: {destination}")
-    print(
-        "bench: whisper-bench --engine openvino "
-        f"--model {args.model} --weight-format {args.weight_format}"
-    )
-    return 0
-
-
 def _prepare_destination(destination: Path, force: bool) -> None:
     if destination.exists() and not destination.is_dir():
         raise FileExistsError(f"export path is a file: {destination}")
@@ -231,7 +150,3 @@ def _prepare_destination(destination: Path, force: bool) -> None:
 
 def _stderr(message: str) -> None:
     print(message, file=sys.stderr, flush=True)
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

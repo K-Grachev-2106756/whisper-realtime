@@ -131,6 +131,209 @@ def onnx_generation_options(model_dir: Path) -> dict[str, bool]:
     return {"use_merged": False, "use_cache": False}
 
 
+_ORT_TO_TORCH_DTYPE = {
+    "tensor(float)": "float32",
+    "tensor(float16)": "float16",
+    "tensor(bfloat16)": "bfloat16",
+    "tensor(int64)": "int64",
+    "tensor(int32)": "int32",
+    "tensor(bool)": "bool",
+}
+_TORCH_TO_NP_DTYPE = {
+    "torch.float32": np.float32,
+    "torch.float16": np.float16,
+    "torch.int64": np.int64,
+    "torch.int32": np.int32,
+    "torch.bool": np.bool_,
+}
+
+
+def _ort_dtype(type_str: str, torch_mod: Any):
+    attr = _ORT_TO_TORCH_DTYPE.get(type_str, "float32")
+    return getattr(torch_mod, attr)
+
+
+def _run_ort_session(
+    session: Any,
+    output_names: list[str],
+    inputs: dict[str, Any],
+    *,
+    provider: str,
+    device_id: int,
+    torch_device: Any,
+    torch_mod: Any,
+) -> list[Any]:
+    """Execute an ORT session on CPU or via CUDA IO Binding on GPU."""
+    if provider != "CUDAExecutionProvider":
+        np_inputs = {k: v.detach().cpu().numpy() for k, v in inputs.items()}
+        return [torch_mod.from_numpy(out) for out in session.run(output_names, np_inputs)]
+
+    io_binding = session.io_binding()
+    kept_refs: list[Any] = []
+    for name, tensor in inputs.items():
+        gpu_tensor = tensor.to(device=torch_device).contiguous()
+        kept_refs.append(gpu_tensor)
+        np_dtype = _TORCH_TO_NP_DTYPE.get(str(gpu_tensor.dtype), np.float32)
+        io_binding.bind_input(
+            name=name,
+            device_type="cuda",
+            device_id=device_id,
+            element_type=np_dtype,
+            shape=tuple(gpu_tensor.shape),
+            buffer_ptr=gpu_tensor.data_ptr(),
+        )
+    for name in output_names:
+        io_binding.bind_output(name, device_type="cuda", device_id=device_id)
+    session.run_with_iobinding(io_binding)
+    results: list[Any] = []
+    for ort_val in io_binding.get_outputs():
+        if hasattr(ort_val, "__dlpack__"):
+            results.append(torch_mod.from_dlpack(ort_val))
+        else:
+            results.append(torch_mod.from_numpy(ort_val.numpy()).to(device=torch_device))
+    del kept_refs
+    return results
+
+
+def _load_ir_onnx_model(
+    model_dir: Path,
+    *,
+    provider: str,
+    provider_options: dict[str, Any] | None,
+    session_options: Any,
+) -> Any | None:
+    """Load a pruned/IR-exported ONNX pair (encoder + explicit-cache decoder) if present."""
+    if (model_dir / "decoder_with_past_model.onnx").is_file() or (
+        model_dir / "decoder_model_merged.onnx"
+    ).is_file():
+        return None
+    enc_path = model_dir / "encoder_model.onnx"
+    dec_path = model_dir / "decoder_model.onnx"
+    if not (enc_path.is_file() and dec_path.is_file()):
+        return None
+    import onnxruntime as ort
+
+    providers: list[Any] = [(provider, provider_options)] if provider_options else [provider]
+    opts = session_options if session_options is not None else ort.SessionOptions()
+    decoder = ort.InferenceSession(str(dec_path), opts, providers=providers)
+    cross_inputs = [arg.name for arg in decoder.get_inputs() if arg.name.startswith("cross.")]
+    if not cross_inputs:
+        return None
+    encoder = ort.InferenceSession(str(enc_path), opts, providers=providers)
+
+    from types import SimpleNamespace
+    import torch
+    from transformers import DynamicCache, EncoderDecoderCache, GenerationConfig, WhisperConfig
+    from transformers.modeling_outputs import BaseModelOutput, Seq2SeqLMOutput
+    from transformers.models.whisper.modeling_whisper import (
+        WhisperForConditionalGeneration,
+        WhisperPreTrainedModel,
+    )
+
+    device_id = int((provider_options or {}).get("device_id", 0))
+    torch_device = (
+        torch.device(f"cuda:{device_id}")
+        if provider == "CUDAExecutionProvider"
+        else torch.device("cpu")
+    )
+    input_dtypes = {arg.name: _ort_dtype(arg.type, torch) for arg in decoder.get_inputs()}
+    enc_input_dtype = _ort_dtype(encoder.get_inputs()[0].type, torch)
+    cache_shapes = {
+        arg.name: arg.shape
+        for arg in decoder.get_inputs()
+        if arg.name.startswith("past_key_values.")
+    }
+
+    class _Encoder(torch.nn.Module):
+        main_input_name = "input_features"
+        conv1 = SimpleNamespace(stride=(1,))
+        conv2 = SimpleNamespace(stride=(2,))
+
+        def forward(self, input_features, **kwargs):
+            names = [output.name for output in encoder.get_outputs()]
+            outputs = _run_ort_session(
+                encoder,
+                names,
+                {"input_features": input_features.to(dtype=enc_input_dtype)},
+                provider=provider,
+                device_id=device_id,
+                torch_device=torch_device,
+                torch_mod=torch,
+            )
+            hidden, *cross_cache = outputs
+            result = BaseModelOutput(last_hidden_state=hidden)
+            for name, value in zip(names[1:], cross_cache):
+                result[name] = value
+            return result
+
+    class _PrunedOnnxWhisper(WhisperForConditionalGeneration):
+        def __init__(self, config):
+            WhisperPreTrainedModel.__init__(self, config)
+            self.model = torch.nn.Module()
+            self.model.encoder = _Encoder()
+            self.max_target_positions = config.max_target_positions
+            self.device_anchor = torch.nn.Parameter(
+                torch.empty(0, device=torch_device), requires_grad=False
+            )
+
+        def get_encoder(self):
+            return self.model.encoder
+
+        def forward(
+            self,
+            input_features=None,
+            decoder_input_ids=None,
+            encoder_outputs=None,
+            past_key_values=None,
+            attention_mask=None,
+            use_cache=True,
+            **kwargs,
+        ):
+            if encoder_outputs is None:
+                encoder_outputs = self.get_encoder()(input_features)
+            inputs: dict[str, Any] = {
+                "input_ids": decoder_input_ids.to(dtype=input_dtypes.get("input_ids", torch.int64))
+            }
+            for name in cross_inputs:
+                inputs[name] = encoder_outputs[name].to(dtype=input_dtypes[name])
+            cached = past_key_values is not None and past_key_values.get_seq_length() > 0
+            names = ["logits"]
+            for layer in range(self.config.decoder_layers):
+                for kind in ("key", "value"):
+                    name = f"past_key_values.{layer}.decoder.{kind}"
+                    if cached:
+                        state = past_key_values.self_attention_cache.layers[layer]
+                        tensor = state.keys if kind == "key" else state.values
+                        inputs[name] = tensor.to(dtype=input_dtypes[name])
+                    else:
+                        _, heads, _, head_width = cache_shapes[name]
+                        inputs[name] = torch.empty(
+                            (decoder_input_ids.shape[0], heads, 0, head_width),
+                            dtype=input_dtypes[name],
+                            device=torch_device,
+                        )
+                    names.append(f"present.{layer}.decoder.{kind}")
+            logits, *states = _run_ort_session(
+                decoder,
+                names,
+                inputs,
+                provider=provider,
+                device_id=device_id,
+                torch_device=torch_device,
+                torch_mod=torch,
+            )
+            cache = None
+            if use_cache:
+                pairs = [(k, v) for k, v in zip(states[::2], states[1::2])]
+                cache = EncoderDecoderCache(DynamicCache(pairs), DynamicCache())
+            return Seq2SeqLMOutput(logits=logits, past_key_values=cache)
+
+    model = _PrunedOnnxWhisper(WhisperConfig.from_pretrained(model_dir, local_files_only=True))
+    model.generation_config = GenerationConfig.from_pretrained(model_dir, local_files_only=True)
+    model._ort_sessions = {"encoder_model.onnx": encoder, "decoder_model.onnx": decoder}
+    return model.eval()
+
+
 def load_onnx_model(
     model_dir: Path,
     *,
@@ -139,6 +342,14 @@ def load_onnx_model(
     session_options: Any,
     generation: dict[str, bool] | None = None,
 ) -> Any:
+    pruned = _load_ir_onnx_model(
+        model_dir,
+        provider=provider,
+        provider_options=provider_options,
+        session_options=session_options,
+    )
+    if pruned is not None:
+        return pruned
     try:
         from optimum.onnxruntime import ORTModelForSpeechSeq2Seq
     except ImportError as exc:
@@ -167,9 +378,9 @@ def load_processor(model_dir: Path) -> Any:
     return AutoProcessor.from_pretrained(model_dir)
 
 
-def is_long_form(samples: np.ndarray) -> bool:
-    """Whisper's encoder window is 30 seconds. Anything longer needs long-form generate."""
-    return int(samples.shape[0]) > 30 * TARGET_SAMPLE_RATE
+def is_long_form(samples: np.ndarray, *, max_samples: int = 30 * TARGET_SAMPLE_RATE) -> bool:
+    """Whisper's encoder window is 30 seconds by default (or 20s when truncated)."""
+    return int(samples.shape[0]) > int(max_samples)
 
 
 def mel_features(extractor: Any, audio: np.ndarray, *, long_form: bool) -> Any:
@@ -313,7 +524,10 @@ class OnnxWhisperEngine:
         if audio.size == 0:
             return ""
         model, processor = self._ensure_runtime()
-        long_form = is_long_form(audio)
+        max_samples = int(
+            getattr(processor.feature_extractor, "n_samples", 30 * TARGET_SAMPLE_RATE)
+        )
+        long_form = is_long_form(audio, max_samples=max_samples)
         features = mel_features(processor.feature_extractor, audio, long_form=long_form)
         input_features = place_on_provider(
             getattr(features, "input_features", features),

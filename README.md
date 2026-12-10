@@ -108,11 +108,11 @@ for chunk_s in (2.0, 5.0, 10.0, 30.0):
 
 ```bash
 pip install --upgrade-strategy eager -e ".[openvino]"
-whisper-openvino-export --model tiny.en
-whisper-openvino-export --model base.en --weight-format fp16
+whisper-export --model tiny.en --steps openvino,ov-int8
+whisper-export --model base.en --steps openvino
 ```
 
-Если команда `whisper-openvino-export` ещё не видна в окружении, тот же вход: `python -m whisper_realtime.openvino_export`.
+Если команда `whisper-export` ещё не видна в окружении, тот же вход: `python -m whisper_realtime.optimizations.cli`.
 
 После экспорта тот же `whisper-bench` меряет скорость. Движок `openvino` отдаёт текст через `transcribe`, поэтому метрики, порции и отчёт остаются прежними.
 
@@ -128,11 +128,11 @@ whisper-bench --engine openvino --model tiny.en --weight-format int8 --limit 20 
 
 ```bash
 pip install --upgrade-strategy eager -e ".[onnx]"
-whisper-onnx-export --model tiny.en
-whisper-onnx-export --model base.en --dtype fp16
+whisper-export --model tiny.en --steps onnx
+whisper-export --model base.en --steps onnx-fp16
 ```
 
-Если команда `whisper-onnx-export` ещё не видна в окружении, тот же вход: `python -m whisper_realtime.onnx_export`.
+Если команда `whisper-export` ещё не видна в окружении, тот же вход: `python -m whisper_realtime.optimizations.cli`.
 
 Движок `onnx` отдаёт текст через `transcribe`, поэтому метрики, порции и отчёт те же, что у обычного Whisper и у OpenVINO.
 
@@ -195,19 +195,19 @@ whisper-bench --model tiny.en --device cpu --quantization dynamic-int8 --limit 2
 
 ## Статическая INT4/INT8-квантизация
 
-Экспорт прогоняет fp32 Whisper по калибровочному сплиту и пишет веса линейных слоёв в INT8 или INT4: `models/quant/<модель>-<схема>`. Бенчмарк читает каталог движком `quantization` на CPU или CUDA и калибровку не повторяет. Сплит калибровки попадает в `engine_info.calibration`.
+Экспорт прогоняет fp32 Whisper по калибровочному сплиту и сохраняет квантованные веса линейных слоёв через `torchao` (`Int8Tensor` со статическим W8A8 и шкалами внутри `nn.Linear.weight` для INT8, `IntxUnpackedToInt8Tensor` для INT4): `models/quant/<модель>-<схема>`. Бенчмарк читает каталог движком `torch` на CPU или CUDA и калибровку не повторяет. Отдельным шагом можно включить или выключить `torch.compile` для энкодера флагами `--compile` / `--no-compile` (по умолчанию выключено; также работает с `--engine whisper`). Сплит калибровки попадает в `engine_info.calibration`.
 
 ```bash
-whisper-quant-export --model tiny.en --quantization static-int4 --subset clean --split validation --limit 20
-whisper-bench --engine quantization --model tiny.en --quantization static-int4 --dtype fp16 --device cuda --subset clean --split test --limit 20 --output results/tiny-int4-cuda.json
+whisper-export --model tiny.en --steps torch-int4 --subset clean --split validation --limit 20
+whisper-bench --engine torch --model tiny.en --quantization static-int4 --dtype fp16 --device cuda --subset clean --split test --limit 20 --output results/tiny-int4-cuda.json
 ```
 
-`--quantization` — `static-int8`, `static-int4`, и те же ширины только для энкодера или декодера: `encoder-static-int8`, `encoder-static-int4`, `decoder-static-int8`, `decoder-static-int4`. По умолчанию `static-int8`, сплит калибровки `validation`. `--device cuda` гоняет матрицы квантованных слоёв на GPU. `--dtype fp16` на CUDA считает плавающую часть Whisper в fp16, как у ONNX; без этого флага она остаётся fp32. На CPU доступен только `--dtype fp32`. Если `whisper-quant-export` ещё не видна в окружении, тот же вход: `python -m whisper_realtime.quant_export`.
+`--quantization` — `static-int8`, `static-int4`, и те же ширины только для энкодера или декодера: `encoder-static-int8`, `encoder-static-int4`, `decoder-static-int8`, `decoder-static-int4`. По умолчанию `static-int8`, сплит калибровки `validation`. `--device cuda` гоняет матрицы квантованных слоёв на GPU. `--dtype fp16` на CUDA считает плавающую часть Whisper в fp16, как у ONNX; без этого флага она остаётся fp32. На CPU доступен только `--dtype fp32`. Если `whisper-export` ещё не видна в окружении, тот же вход: `python -m whisper_realtime.optimizations.cli`.
 
 Для сравнения с CTranslate2 установите `pip install -e ".[whisper,data,faster]"`. Запуск на CPU с жадным декодированием:
 
 ```bash
-whisper-bench --engine faster-whisper --model tiny.en --compute-type int8 --threads 8
+whisper-bench --engine ctranslate2 --model tiny.en --compute-type int8 --threads 8
 ```
 
 На GPU сравните обычный `--device cuda --fp16` с теми же флагами и `--precast-fp16`. Последний заранее переводит веса линейных и свёрточных слоёв Whisper и матрицу словаря декодера в FP16, чтобы убрать их повторное преобразование при декодировании.

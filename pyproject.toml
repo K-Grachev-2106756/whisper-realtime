@@ -14,7 +14,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-whisper = ["openai-whisper>=20231117", "torch"]
+whisper = ["openai-whisper>=20231117", "torch", "torchao"]
 faster = ["faster-whisper>=1.1"]
 # datasets 5.1 requires huggingface-hub>=1.31. optimum-intel 2.2 allows only hub<1.22.
 data = ["datasets>=2.18,<5.1", "soundfile>=0.12"]
@@ -30,13 +30,12 @@ onnx = [
     "optimum[onnxruntime]>=1.24",
     "transformers>=4.46",
 ]
+nni = ["nni>=3.0"]
 dev = ["pytest>=8.0"]
 
 [project.scripts]
 whisper-bench = "whisper_realtime.cli:main"
-whisper-openvino-export = "whisper_realtime.openvino_export:main"
-whisper-onnx-export = "whisper_realtime.onnx_export:main"
-whisper-quant-export = "whisper_realtime.quant_export:main"
+whisper-export = "whisper_realtime.optimizations.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
