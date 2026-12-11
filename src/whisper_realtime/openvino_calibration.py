@@ -24,6 +24,28 @@ from whisper_realtime.openvino_models import (
     ENCODER_KEEP_RATIO,
     retained_head_count,
 )
+from whisper_realtime.pruning_cache import (
+    calibration_reference_fingerprint,
+    default_prune_cache_dir,
+    hash_bytes,
+    load_cached_pruning,
+    make_cache_key,
+    save_cached_pruning,
+)
+
+
+def _ir_weight_signature(model, preferred_name: str) -> str:
+    fallback = None
+    for op in model.get_ordered_ops():
+        if op.get_type_name() != "Constant":
+            continue
+        if op.friendly_name == preferred_name:
+            return hash_bytes([np.ascontiguousarray(op.data).tobytes()])
+        if fallback is None and op.data.size >= 64:
+            fallback = op
+    if fallback is not None:
+        return hash_bytes([np.ascontiguousarray(fallback.data).tobytes()])
+    return "empty"
 
 
 class _CalibrationFeatures:
@@ -307,28 +329,92 @@ def calibrated_export(
     core = ov.Core()
     read = core.read_model
     contribution = strategy == "custom"
+    cache_dir = default_prune_cache_dir()
+    arch = [
+        int(cfg["encoder_layers"]),
+        int(cfg["encoder_attention_heads"]),
+        int(cfg["d_model"]),
+        int(cfg["decoder_layers"]),
+        int(cfg["decoder_attention_heads"]),
+    ]
+    calib_sig = calibration_reference_fingerprint(reference)
+
+    encoder = read(fp16 / ENCODER)
+    enc_sig = _ir_weight_signature(encoder, "self.layers.0.self_attn.out_proj._openvino_orig_weight")
+
     encoder_heads = decoder_heads = None
     if strategy and not contribution:
-        from whisper_realtime.nni_heads import nni_head_selections
+        nni_calib = "weight-only" if strategy in ("nni-l1", "nni-l2") else calib_sig
+        nni_meta = {
+            "version": 1,
+            "backend": "openvino",
+            "strategy": strategy,
+            "arch": arch,
+            "enc_sig": enc_sig,
+            "encoder_keep_ratio": round(float(encoder_keep_ratio), 6),
+            "decoder_keep_ratio": round(float(decoder_keep_ratio), 6),
+            "calib_sig": nni_calib,
+        }
+        nni_key = make_cache_key(nni_meta)
+        cached = load_cached_pruning(cache_dir, f"ov_{strategy}", nni_key)
+        if cached is not None:
+            encoder_heads = np.asarray(cached["encoder"], dtype=np.int64)
+            decoder_heads = {
+                k: np.asarray(v, dtype=np.int64) for k, v in cached["decoder"].items()
+            }
+        else:
+            from whisper_realtime.nni_heads import nni_head_selections
 
-        encoder_heads, decoder_heads = nni_head_selections(
-            source,
-            features,
-            strategy,
-            encoder_keep_ratio=encoder_keep_ratio,
-            decoder_keep_ratio=decoder_keep_ratio,
-        )
+            encoder_heads, decoder_heads = nni_head_selections(
+                source,
+                features,
+                strategy,
+                encoder_keep_ratio=encoder_keep_ratio,
+                decoder_keep_ratio=decoder_keep_ratio,
+            )
+            save_cached_pruning(
+                cache_dir,
+                f"ov_{strategy}",
+                nni_key,
+                {
+                    "encoder": encoder_heads.tolist(),
+                    "decoder": {k: v.tolist() for k, v in decoder_heads.items()},
+                },
+                meta=nni_meta,
+            )
 
     details: dict = {}
     if contribution:
-        ref_path = work / "encoder-ref-int8.xml"
-        ov.save_model(compress(read(fp16 / ENCODER), "int8", "symmetric"), ref_path)
-        ref_ranges = _collect_ranges(read(ref_path), cfg, features) if fuse_gelu else None
-        encoder_heads = _encoder_selection(
-            read(ref_path), cfg, features, ref_ranges, keep_ratio=encoder_keep_ratio
-        )
+        enc_meta = {
+            "version": 1,
+            "backend": "openvino",
+            "part": "encoder",
+            "strategy": "custom",
+            "arch": arch,
+            "enc_sig": enc_sig,
+            "fuse_gelu": bool(fuse_gelu),
+            "encoder_keep_ratio": round(float(encoder_keep_ratio), 6),
+            "calib_sig": calib_sig,
+        }
+        enc_key = make_cache_key(enc_meta)
+        cached_enc = load_cached_pruning(cache_dir, "ov_custom_encoder", enc_key)
+        if cached_enc is not None:
+            encoder_heads = np.asarray(cached_enc["encoder"], dtype=np.int64)
+        else:
+            ref_path = work / "encoder-ref-int8.xml"
+            ov.save_model(compress(read(fp16 / ENCODER), "int8", "symmetric"), ref_path)
+            ref_ranges = _collect_ranges(read(ref_path), cfg, features) if fuse_gelu else None
+            encoder_heads = _encoder_selection(
+                read(ref_path), cfg, features, ref_ranges, keep_ratio=encoder_keep_ratio
+            )
+            save_cached_pruning(
+                cache_dir,
+                "ov_custom_encoder",
+                enc_key,
+                {"encoder": encoder_heads.tolist()},
+                meta=enc_meta,
+            )
 
-    encoder = read(fp16 / ENCODER)
     enc_width = cfg["d_model"]
     if encoder_heads is not None:
         slice_heads(encoder, cfg, "encoder", {"self": encoder_heads})
@@ -351,16 +437,50 @@ def calibrated_export(
     decoder = read(fp16 / DECODER)
     dec_width = cfg["d_model"]
     if contribution:
-        calibration_dir = work / "calibration"
-        calibration_dir.mkdir()
-        _copy_assets(fp16, calibration_dir)
-        for ext in (".xml", ".bin"):
-            src = (destination / ENCODER).with_suffix(ext)
-            os.link(src, calibration_dir / src.name)
-        ov.save_model(compress(decoder.clone(), "int8", "symmetric"), calibration_dir / DECODER)
-        decoder_heads = _decoder_selection(
-            calibration_dir, cfg, features, keep_ratio=decoder_keep_ratio
+        dec_sig = _ir_weight_signature(
+            decoder, "self.model.decoder.layers.0.self_attn.out_proj._openvino_orig_weight"
         )
+        dec_meta = {
+            "version": 1,
+            "backend": "openvino",
+            "part": "decoder",
+            "strategy": "custom",
+            "arch": arch,
+            "enc_sig": enc_sig,
+            "dec_sig": dec_sig,
+            "encoder_heads": encoder_heads.tolist() if encoder_heads is not None else None,
+            "encoder_precision": encoder_precision,
+            "scheme": scheme,
+            "fuse_gelu": bool(fuse_gelu),
+            "decoder_keep_ratio": round(float(decoder_keep_ratio), 6),
+            "calib_sig": calib_sig,
+        }
+        dec_key = make_cache_key(dec_meta)
+        cached_dec = load_cached_pruning(cache_dir, "ov_custom_decoder", dec_key)
+        if cached_dec is not None:
+            decoder_heads = {
+                k: np.asarray(v, dtype=np.int64) for k, v in cached_dec["decoder"].items()
+            }
+        else:
+            calibration_dir = work / "calibration"
+            calibration_dir.mkdir()
+            _copy_assets(fp16, calibration_dir)
+            for ext in (".xml", ".bin"):
+                src = (destination / ENCODER).with_suffix(ext)
+                os.link(src, calibration_dir / src.name)
+            ov.save_model(
+                compress(decoder.clone(), "int8", "symmetric"), calibration_dir / DECODER
+            )
+            decoder_heads = _decoder_selection(
+                calibration_dir, cfg, features, keep_ratio=decoder_keep_ratio
+            )
+            save_cached_pruning(
+                cache_dir,
+                "ov_custom_decoder",
+                dec_key,
+                {"decoder": {k: v.tolist() for k, v in decoder_heads.items()}},
+                meta=dec_meta,
+            )
     if decoder_heads is not None:
         slice_heads(decoder, cfg, "decoder", decoder_heads)
         dec_width = decoder_heads["self"].shape[1] * (

@@ -3,6 +3,7 @@
 import argparse
 import json
 import random
+import sys
 from pathlib import Path
 
 from whisper_realtime.benchmark.config import BenchmarkConfig
@@ -169,9 +170,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     result = pipeline.build(options)
     if result.artifact_dir is not None:
-        print(f"artifact: {result.artifact_dir}")
-    print(f"engine: {result.engine.name}")
-    print(f"recipe: {json.dumps(result.recipe)}")
+        print(f"artifact: {result.artifact_dir}", flush=True)
+    print(f"engine: {result.engine.name}", flush=True)
+    print(f"recipe: {json.dumps(result.recipe)}", flush=True)
 
     if args.bench:
         if args.bench_manifest is not None:
@@ -203,15 +204,16 @@ def main(argv: list[str] | None = None) -> int:
             normalizer=resolve_normalizer(),
             dataset=dataset_name,
             metadata={"recipe": result.recipe},
+            progress=lambda message: print(message, file=sys.stderr, flush=True),
         )
-        print(format_summary(report))
+        print(format_summary(report), flush=True)
         if args.bench_output is not None:
             args.bench_output.parent.mkdir(parents=True, exist_ok=True)
             args.bench_output.write_text(
                 json.dumps(report.to_dict(), indent=2, ensure_ascii=False, allow_nan=False) + "\n",
                 encoding="utf-8",
             )
-            print(f"report: {args.bench_output}")
+            print(f"report: {args.bench_output}", flush=True)
     return 0
 
 

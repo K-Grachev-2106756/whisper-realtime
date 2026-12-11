@@ -435,6 +435,7 @@ def build_torch_pipeline(
             engine=calib_engine,
             encoder_keep_ratio=pruning.encoder_keep_ratio,
             decoder_keep_ratio=pruning.decoder_keep_ratio,
+            model_name=options.model,
         )
         apply_pruned_heads(model, pruned_heads)
 

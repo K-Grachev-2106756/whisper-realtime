@@ -11,6 +11,7 @@ quantization, ``torch.compile``, and stock ``whisper.transcribe``.
 """
 
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -24,6 +25,16 @@ from whisper_realtime.openvino_models import (
     pruning_strategy,
     retained_head_count,
 )
+from whisper_realtime.pruning_cache import (
+    default_prune_cache_dir,
+    hash_bytes,
+    load_cached_pruning,
+    make_cache_key,
+    save_cached_pruning,
+    utterances_fingerprint,
+)
+
+_UNSET = object()
 
 
 def _attention_modules(model: Any) -> tuple[list[Any], list[Any], list[Any]]:
@@ -185,6 +196,45 @@ def _nni_torch_head_selections(
     }
 
 
+def _torch_cache_payload(
+    model: Any,
+    strategy: str,
+    utterances: Sequence[Any],
+    *,
+    model_name: str | None,
+    encoder_keep_ratio: float,
+    decoder_keep_ratio: float,
+) -> dict[str, Any]:
+    enc_attns, dec_self, _ = _attention_modules(model)
+    arch = [
+        len(enc_attns),
+        int(enc_attns[0].n_head),
+        int(enc_attns[0].out.in_features),
+        len(dec_self),
+        int(dec_self[0].n_head),
+        int(dec_self[0].out.in_features),
+    ]
+    weight_sig = hash_bytes(
+        [
+            enc_attns[0].out.weight.detach().float().cpu().numpy().tobytes(),
+            dec_self[0].out.weight.detach().float().cpu().numpy().tobytes(),
+        ]
+    )
+    needs_calib = strategy == "custom" or NNI_CRITERIA.get(strategy, "").endswith("_activation")
+    calib_sig = utterances_fingerprint(utterances) if needs_calib else "weight-only"
+    return {
+        "version": 1,
+        "backend": "torch",
+        "model": model_name or "unknown",
+        "strategy": strategy,
+        "encoder_keep_ratio": round(float(encoder_keep_ratio), 6),
+        "decoder_keep_ratio": round(float(decoder_keep_ratio), 6),
+        "arch": arch,
+        "weight_sig": weight_sig,
+        "calib_sig": calib_sig,
+    }
+
+
 def select_torch_heads(
     model: Any,
     strategy: str,
@@ -193,29 +243,57 @@ def select_torch_heads(
     engine: Any = None,
     encoder_keep_ratio: float = ENCODER_KEEP_RATIO,
     decoder_keep_ratio: float = DECODER_KEEP_RATIO,
+    model_name: str | None = None,
+    cache_dir: Any = _UNSET,
 ) -> dict[str, Any]:
-    """Compute retained attention head indices for a PyTorch Whisper model."""
+    """Compute (or load cached) retained attention head indices for a PyTorch Whisper model."""
     resolved = pruning_strategy(strategy)
     if resolved is None:
         raise ValueError("strategy must name a pruning strategy")
     if resolved == "custom":
         if engine is None:
             raise ValueError("contribution head pruning requires an engine for calibration")
-        return _contribution_head_selections(
+        if not utterances:
+            raise ValueError("contribution head pruning requires at least one calibration utterance")
+    elif NNI_CRITERIA[resolved].endswith("_activation") and not utterances:
+        raise ValueError(f"{resolved} pruning requires at least one calibration utterance")
+
+    resolved_cache = default_prune_cache_dir() if cache_dir is _UNSET else (
+        Path(cache_dir) if cache_dir is not None else None
+    )
+    payload = _torch_cache_payload(
+        model,
+        resolved,
+        utterances,
+        model_name=model_name,
+        encoder_keep_ratio=encoder_keep_ratio,
+        decoder_keep_ratio=decoder_keep_ratio,
+    )
+    key = make_cache_key(payload)
+    namespace = f"torch_{resolved}"
+    cached = load_cached_pruning(resolved_cache, namespace, key)
+    if cached is not None:
+        return cached
+
+    if resolved == "custom":
+        selected = _contribution_head_selections(
             model,
             utterances,
             engine,
             encoder_keep_ratio=encoder_keep_ratio,
             decoder_keep_ratio=decoder_keep_ratio,
         )
-    return _nni_torch_head_selections(
-        model,
-        utterances,
-        engine,
-        resolved,
-        encoder_keep_ratio=encoder_keep_ratio,
-        decoder_keep_ratio=decoder_keep_ratio,
-    )
+    else:
+        selected = _nni_torch_head_selections(
+            model,
+            utterances,
+            engine,
+            resolved,
+            encoder_keep_ratio=encoder_keep_ratio,
+            decoder_keep_ratio=decoder_keep_ratio,
+        )
+    save_cached_pruning(resolved_cache, namespace, key, selected, meta=payload)
+    return selected
 
 
 def _slice_linear(module: torch.nn.Linear, *, row_idx=None, col_idx=None) -> torch.nn.Linear:
