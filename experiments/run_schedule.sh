@@ -4,8 +4,8 @@
 # Runs Phases 0-5 from the agreed CPU experiment plan:
 #   Phase 0: Baselines (PyTorch FP32, CTranslate2 FP32 & INT8)
 #   Phase 1: Torch quantization with vs without torch.compile
-#   Phase 2: Structured head pruning (prune-custom, NNI L1, NNI L2-act, prune-custom + torch-static-int8 + compile)
-#   Phase 3: Encoder-window truncation after pruning (window-20, window-adaptive with overlap)
+#   Phase 2: Structured head pruning (prune-custom, NNI L1, NNI L2-act, prune-custom + torch-dynamic-int8 + compile)
+#   Phase 3: Encoder-window truncation after pruning (W1: window-20, W2: window-adaptive, W3: dynamic-int8 + compile + window-20)
 #   Phase 4: OpenVINO (FP32, FP16, INT8, INT8/INT4, INT4, GELU fusion, prune-custom, window-20)
 #   Phase 5: ONNX Runtime (FP32, dynamic-int8, static-int8, prune-custom, window-20)
 #
@@ -440,10 +440,11 @@ for path in files:
         "engine": data.get("engine", "-"),
         "off_wer": pct((off.get("wer") or {}).get("micro")),
         "off_rtf": num(off.get("rtf_corpus")),
-        "off_p95_ms": ms((off.get("latency_s") or {}).get("p95")),
+        "off_p50_ms": ms((off.get("latency_s") or {}).get("p50")),
+        "off_p90_ms": ms((off.get("latency_s") or {}).get("p90")),
         "st_wer": pct((st.get("wer") or {}).get("micro")),
         "st_rtf": num(st.get("rtf_corpus")),
-        "st_p95_ms": ms((st.get("chunk_latency_s") or {}).get("p95")),
+        "st_p90_ms": ms((st.get("chunk_latency_s") or {}).get("p90")),
         "st_miss": pct(st.get("deadline_miss_rate")),
         "rss_mib": num(data.get("peak_process_rss_mib"), "{:.1f}"),
         "energy_j": num(off.get("energy_j_total"), "{:.1f}"),
@@ -454,10 +455,11 @@ headers = [
     ("engine", "Engine"),
     ("off_wer", "Off WER"),
     ("off_rtf", "Off RTF"),
-    ("off_p95_ms", "Off p95 (ms)"),
+    ("off_p50_ms", "Off p50 (ms)"),
+    ("off_p90_ms", "Off p90 (ms)"),
     ("st_wer", "Str WER"),
     ("st_rtf", "Str RTF"),
-    ("st_p95_ms", "Str p95 (ms)"),
+    ("st_p90_ms", "Str p90 (ms)"),
     ("st_miss", "Miss %"),
     ("rss_mib", "Peak RSS (MiB)"),
     ("energy_j", "Off Energy (J)"),
@@ -578,12 +580,11 @@ run_step 2 P2b "Structured head pruning (prune-nni-l2-activation, FP32)" \
     do_export_and_bench "$NNI_PYTHON" \
     "prune-nni-l2-activation,torch" 1 "" "$RESULTS_DIR/P2b_prune_nni_l2_act_torch.json"
 
-run_step 2 P3 "prune-custom + TorchAO static INT8 + compile" \
-    "$RESULTS_DIR/P3_prune_custom_torch_static_int8_compile.json" \
-    do_export_then_bench "$TORCH_PYTHON" "$TORCH_PYTHON" \
-    "prune-custom,torch-static-int8" 1 "$MODELS_DIR/prune-custom-torch-static-int8" torch \
-    "$RESULTS_DIR/P3_prune_custom_torch_static_int8_compile.json" \
-    --quantization static-int8 --compile
+run_step 2 P3 "prune-custom + PyTorch dynamic INT8 + compile" \
+    "$RESULTS_DIR/P3_prune_custom_torch_dynamic_int8_compile.json" \
+    do_export_and_bench "$TORCH_PYTHON" \
+    "prune-custom,torch-dynamic-int8,compile" 1 "" \
+    "$RESULTS_DIR/P3_prune_custom_torch_dynamic_int8_compile.json"
 
 # ---------------------------------------------------------------------------
 # Phase 3 — Audio / Encoder-Window Truncation (ONLY after pruning)
@@ -598,19 +599,11 @@ run_step 3 W2 "prune-custom + Torch FP32 + window-adaptive (overlapped)" \
     do_export_and_bench "$TORCH_PYTHON" \
     "prune-custom,torch,window-adaptive" 1 "" "$RESULTS_DIR/W2_prune_custom_torch_window_adaptive.json"
 
-run_step 3 W3 "prune-custom + TorchAO static INT8 + compile + window-20" \
-    "$RESULTS_DIR/W3_prune_custom_torch_static_int8_compile_window20.json" \
+run_step 3 W3 "prune-custom + PyTorch dynamic INT8 + compile + window-20" \
+    "$RESULTS_DIR/W3_prune_custom_torch_dynamic_int8_compile_window20.json" \
     do_export_and_bench "$TORCH_PYTHON" \
-    "prune-custom,torch-static-int8,compile,window-20" 1 \
-    "$MODELS_DIR/prune-custom-torch-static-int8-w20" \
-    "$RESULTS_DIR/W3_prune_custom_torch_static_int8_compile_window20.json"
-
-run_step 3 W4 "prune-custom + TorchAO static INT8 + compile + window-adaptive" \
-    "$RESULTS_DIR/W4_prune_custom_torch_static_int8_compile_window_adaptive.json" \
-    do_export_and_bench "$TORCH_PYTHON" \
-    "prune-custom,torch-static-int8,compile,window-adaptive" 1 \
-    "$MODELS_DIR/prune-custom-torch-static-int8-wadaptive" \
-    "$RESULTS_DIR/W4_prune_custom_torch_static_int8_compile_window_adaptive.json"
+    "prune-custom,torch-dynamic-int8,compile,window-20" 1 "" \
+    "$RESULTS_DIR/W3_prune_custom_torch_dynamic_int8_compile_window20.json"
 
 # ---------------------------------------------------------------------------
 # Phase 4 — OpenVINO (CPU)
