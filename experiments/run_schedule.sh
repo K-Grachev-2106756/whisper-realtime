@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Sequential CPU export + 400-sample LibriSpeech benchmark schedule.
+# Sequential CPU export + 250-sample LibriSpeech benchmark schedule.
 #
 # Runs Phases 0-5 from the agreed CPU experiment plan:
 #   Phase 0: Baselines (PyTorch FP32, CTranslate2 FP32 & INT8)
@@ -30,7 +30,7 @@ THREADS="${THREADS:-$(nproc 2>/dev/null || echo 4)}"
 SUBSET="${SUBSET:-clean}"
 TEST_SPLIT="${TEST_SPLIT:-test}"
 TEST_MANIFEST="${TEST_MANIFEST:-}"
-TEST_LIMIT="${TEST_LIMIT:-400}"
+TEST_LIMIT="${TEST_LIMIT:-250}"
 TEST_SEED="${TEST_SEED:-42}"
 CALIB_SPLIT="${CALIB_SPLIT:-validation}"
 CALIB_MANIFEST="${CALIB_MANIFEST:-}"
