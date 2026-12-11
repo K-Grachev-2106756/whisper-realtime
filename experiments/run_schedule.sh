@@ -51,6 +51,7 @@ FORCE=0
 DRY_RUN=0
 CONTINUE_ON_ERROR=0
 SUMMARY_ONLY=0
+CLEANUP_ARTIFACTS=0
 
 usage() {
     cat <<EOF
@@ -79,6 +80,7 @@ Options:
   --models-dir DIR        Directory for exported artifacts (default: models/schedule/<model>)
   --results-dir DIR       Directory for JSON reports and summary (default: results/schedule/<model>)
   --force                 Re-export and re-benchmark even if outputs already exist
+  --cleanup-artifacts     Delete each run's exported model directory after its JSON report succeeds
   --continue-on-error     Log failed runs to failures.log and continue the schedule
   --dry-run               Print every command without executing it
   --summary-only          Generate summary.md / summary.csv from existing JSON reports
@@ -111,6 +113,7 @@ while [[ $# -gt 0 ]]; do
         --models-dir) MODELS_DIR="$2"; shift 2 ;;
         --results-dir) RESULTS_DIR="$2"; shift 2 ;;
         --force) FORCE=1; shift ;;
+        --cleanup-artifacts) CLEANUP_ARTIFACTS=1; shift ;;
         --continue-on-error) CONTINUE_ON_ERROR=1; shift ;;
         --dry-run) DRY_RUN=1; shift ;;
         --summary-only) SUMMARY_ONLY=1; shift ;;
@@ -161,6 +164,13 @@ TORCH_PYTHON="$(_pick_python "${TORCH_PYTHON:-}" "/home/pole/whisper-rt/.venv/bi
 NNI_PYTHON="$(_pick_python "${NNI_PYTHON:-}" "/home/pole/whisper-rt/.venv-nni/bin/python")"
 OV_PYTHON="$(_pick_python "${OV_PYTHON:-}" "/home/pole/whisper-rt/.venv-openvino/bin/python")"
 ONNX_PYTHON="$(_pick_python "${ONNX_PYTHON:-}" "/home/pole/whisper-rt/.venv-onnx/bin/python")"
+if [[ -n "${PRUNED_ONNX_PYTHON:-}" ]]; then
+    PRUNED_ONNX_PYTHON="$PRUNED_ONNX_PYTHON"
+elif "$ONNX_PYTHON" -c "import openvino, optimum.intel" >/dev/null 2>&1; then
+    PRUNED_ONNX_PYTHON="$ONNX_PYTHON"
+else
+    PRUNED_ONNX_PYTHON="$OV_PYTHON"
+fi
 CT2_PYTHON="${CT2_PYTHON:-$DEFAULT_PY}"
 
 export PYTHONPATH="$REPO_ROOT/src${PYTHONPATH:+:$PYTHONPATH}"
@@ -365,6 +375,11 @@ do_export_then_bench() {
         "${bench_extra[@]}" \
         "${common[@]}" \
         --output "$report"
+
+    if [[ "$CLEANUP_ARTIFACTS" -eq 1 && "$DRY_RUN" -eq 0 && -f "$report" && -d "$artifact_dir" ]]; then
+        log "  cleanup artifact: $artifact_dir"
+        rm -rf "$artifact_dir"
+    fi
 }
 
 # 3) Combined whisper-export --bench (used for in-memory pruning & overlapped window-20/adaptive)
@@ -400,6 +415,11 @@ do_export_and_bench() {
     mapfile -t bargs < <(export_bench_args "$report")
     cmd+=("${bargs[@]}")
     exec_cmd "${cmd[@]}"
+
+    if [[ "$CLEANUP_ARTIFACTS" -eq 1 && "$DRY_RUN" -eq 0 && -n "$artifact_dir" && -f "$report" && -d "$artifact_dir" ]]; then
+        log "  cleanup artifact: $artifact_dir"
+        rm -rf "$artifact_dir"
+    fi
 }
 
 generate_summary() {
@@ -684,39 +704,39 @@ run_step 5 OX3 "ONNX static QDQ INT8" \
 
 run_step 5 OX4 "prune-custom + ONNX FP32" \
     "$RESULTS_DIR/OX4_prune_custom_onnx_fp32.json" \
-    do_export_then_bench "$ONNX_PYTHON" "$ONNX_PYTHON" \
+    do_export_then_bench "$PRUNED_ONNX_PYTHON" "$PRUNED_ONNX_PYTHON" \
     "prune-custom,onnx" 1 "$MODELS_DIR/onnx-prune-custom-fp32" onnx \
     "$RESULTS_DIR/OX4_prune_custom_onnx_fp32.json" --dtype fp32
 
 run_step 5 OX5 "prune-custom + ONNX dynamic INT8" \
     "$RESULTS_DIR/OX5_prune_custom_onnx_dynamic_int8.json" \
-    do_export_then_bench "$ONNX_PYTHON" "$ONNX_PYTHON" \
+    do_export_then_bench "$PRUNED_ONNX_PYTHON" "$PRUNED_ONNX_PYTHON" \
     "prune-custom,onnx,onnx-dynamic-int8" 1 "$MODELS_DIR/onnx-prune-custom-dynamic-int8" onnx \
     "$RESULTS_DIR/OX5_prune_custom_onnx_dynamic_int8.json" --dtype fp32
 
 run_step 5 OX6 "prune-custom + ONNX static QDQ INT8" \
     "$RESULTS_DIR/OX6_prune_custom_onnx_static_int8.json" \
-    do_export_then_bench "$ONNX_PYTHON" "$ONNX_PYTHON" \
+    do_export_then_bench "$PRUNED_ONNX_PYTHON" "$PRUNED_ONNX_PYTHON" \
     "prune-custom,onnx,onnx-static-int8" 1 "$MODELS_DIR/onnx-prune-custom-static-int8" onnx \
     "$RESULTS_DIR/OX6_prune_custom_onnx_static_int8.json" --dtype fp32
 
 run_step 5 OX7 "prune-custom + ONNX FP32 + window-20" \
     "$RESULTS_DIR/OX7_prune_custom_onnx_fp32_window20.json" \
-    do_export_and_bench "$ONNX_PYTHON" \
+    do_export_and_bench "$PRUNED_ONNX_PYTHON" \
     "prune-custom,onnx,window-20" 1 \
     "$MODELS_DIR/onnx-prune-custom-fp32-window20" \
     "$RESULTS_DIR/OX7_prune_custom_onnx_fp32_window20.json"
 
 run_step 5 OX8 "prune-custom + ONNX dynamic INT8 + window-20" \
     "$RESULTS_DIR/OX8_prune_custom_onnx_dynamic_int8_window20.json" \
-    do_export_and_bench "$ONNX_PYTHON" \
+    do_export_and_bench "$PRUNED_ONNX_PYTHON" \
     "prune-custom,onnx,onnx-dynamic-int8,window-20" 1 \
     "$MODELS_DIR/onnx-prune-custom-dynamic-int8-window20" \
     "$RESULTS_DIR/OX8_prune_custom_onnx_dynamic_int8_window20.json"
 
 run_step 5 OX9 "prune-custom + ONNX static QDQ INT8 + window-20" \
     "$RESULTS_DIR/OX9_prune_custom_onnx_static_int8_window20.json" \
-    do_export_and_bench "$ONNX_PYTHON" \
+    do_export_and_bench "$PRUNED_ONNX_PYTHON" \
     "prune-custom,onnx,onnx-static-int8,window-20" 1 \
     "$MODELS_DIR/onnx-prune-custom-static-int8-window20" \
     "$RESULTS_DIR/OX9_prune_custom_onnx_static_int8_window20.json"
