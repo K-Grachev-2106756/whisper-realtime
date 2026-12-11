@@ -36,6 +36,7 @@ CALIB_MANIFEST="${CALIB_MANIFEST:-}"
 CALIB_LIMIT="${CALIB_LIMIT:-50}"
 CALIB_SEED="${CALIB_SEED:-0}"
 DOWNLOAD_ROOT="${DOWNLOAD_ROOT:-}"
+MODES="${MODES:-offline}"
 CHUNK_S="${CHUNK_S:-5.0}"
 STRATEGY="${STRATEGY:-independent}"
 WINDOW_OVERLAP="${WINDOW_OVERLAP:-2.0}"
@@ -67,6 +68,7 @@ Options:
   --calib-limit N         Number of validation calibration utterances (default: ${CALIB_LIMIT})
   --calib-seed N          Shuffle seed for calibration utterances (default: ${CALIB_SEED})
   --download-root DIR     Cache directory for Whisper / CTranslate2 weights
+  --mode LIST             Space-separated benchmark modes: "offline" or "offline streaming" (default: ${MODES})
   --chunk-s SEC           Streaming chunk length in seconds (default: ${CHUNK_S})
   --window-overlap SEC    Overlapped chunking overlap in seconds (default: ${WINDOW_OVERLAP})
   --encoder-keep RATIO    Encoder head keep ratio for pruning (default: ${ENCODER_KEEP})
@@ -98,6 +100,7 @@ while [[ $# -gt 0 ]]; do
         --calib-limit) CALIB_LIMIT="$2"; shift 2 ;;
         --calib-seed) CALIB_SEED="$2"; shift 2 ;;
         --download-root) DOWNLOAD_ROOT="$2"; shift 2 ;;
+        --mode) MODES="$2"; shift 2 ;;
         --chunk-s) CHUNK_S="$2"; shift 2 ;;
         --window-overlap) WINDOW_OVERLAP="$2"; shift 2 ;;
         --encoder-keep) ENCODER_KEEP="$2"; shift 2 ;;
@@ -240,13 +243,15 @@ run_step() {
 
 # Common CLI argument builders
 bench_common_args() {
+    local -a mode_arr=()
+    read -r -a mode_arr <<< "$MODES"
     local -a args=(
         --device cpu
         --threads "$THREADS"
         --limit "$TEST_LIMIT"
         --shuffle
         --seed "$TEST_SEED"
-        --mode offline streaming
+        --mode "${mode_arr[@]}"
         --strategy "$STRATEGY"
         --chunk-s "$CHUNK_S"
         --warmup
@@ -278,12 +283,14 @@ export_calib_args() {
 
 export_bench_args() {
     local report="$1"
+    local -a mode_arr=()
+    read -r -a mode_arr <<< "$MODES"
     local -a args=(
         --bench
         --bench-limit "$TEST_LIMIT"
         --bench-shuffle
         --bench-seed "$TEST_SEED"
-        --bench-mode offline streaming
+        --bench-mode "${mode_arr[@]}"
         --bench-strategy "$STRATEGY"
         --bench-chunk-s "$CHUNK_S"
         --warmup
@@ -491,7 +498,7 @@ log "  model=$MODEL  threads=$THREADS  subset=$SUBSET"
 log "  test: split=$TEST_SPLIT limit=$TEST_LIMIT seed=$TEST_SEED"
 log "  calib: split=$CALIB_SPLIT limit=$CALIB_LIMIT seed=$CALIB_SEED"
 log "  pruning: encoder_keep=$ENCODER_KEEP decoder_keep=$DECODER_KEEP"
-log "  window_overlap=${WINDOW_OVERLAP}s  streaming=${STRATEGY} chunk=${CHUNK_S}s"
+log "  window_overlap=${WINDOW_OVERLAP}s  modes=($MODES)  streaming=${STRATEGY} chunk=${CHUNK_S}s"
 log "  phases=$PHASES  only=${ONLY:-<all>}  force=$FORCE  dry_run=$DRY_RUN"
 log "  models_dir=$MODELS_DIR"
 log "  results_dir=$RESULTS_DIR"
