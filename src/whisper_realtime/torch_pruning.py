@@ -31,6 +31,8 @@ from whisper_realtime.pruning_cache import (
     load_cached_pruning,
     make_cache_key,
     save_cached_pruning,
+    shared_calib_fingerprint_from_utterances,
+    shared_pruning_payload,
     utterances_fingerprint,
 )
 
@@ -293,6 +295,26 @@ def select_torch_heads(
             decoder_keep_ratio=decoder_keep_ratio,
         )
     save_cached_pruning(resolved_cache, namespace, key, selected, meta=payload)
+    if model_name:
+        needs_calib = resolved == "custom" or NNI_CRITERIA.get(resolved, "").endswith("_activation")
+        shared_calib = (
+            shared_calib_fingerprint_from_utterances(utterances) if needs_calib else "weight-only"
+        )
+        shared_meta = shared_pruning_payload(
+            model_name=model_name,
+            arch=payload["arch"],
+            strategy=resolved,
+            encoder_keep_ratio=encoder_keep_ratio,
+            decoder_keep_ratio=decoder_keep_ratio,
+            calib_sig=shared_calib,
+        )
+        save_cached_pruning(
+            resolved_cache,
+            f"shared_{resolved}",
+            make_cache_key(shared_meta),
+            selected,
+            meta=shared_meta,
+        )
     return selected
 
 

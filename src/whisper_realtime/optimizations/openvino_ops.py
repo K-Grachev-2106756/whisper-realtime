@@ -248,6 +248,7 @@ def build_openvino_pipeline(
                 calibration_data=calib_path,
                 encoder_keep_ratio=pruning.encoder_keep_ratio if pruning else 1.0,
                 decoder_keep_ratio=pruning.decoder_keep_ratio if pruning else 1.0,
+                model_name=options.model,
             )
             write_export_meta(
                 destination,

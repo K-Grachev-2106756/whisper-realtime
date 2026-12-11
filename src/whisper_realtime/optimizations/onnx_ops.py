@@ -246,6 +246,7 @@ def build_onnx_pipeline(
                 calibration_data=calib_path,
                 encoder_keep_ratio=pruning.encoder_keep_ratio,
                 decoder_keep_ratio=pruning.decoder_keep_ratio,
+                model_name=options.model,
             )
             if window_s != 30:
                 truncate_openvino_encoder_window(pruned_ir, window_s)

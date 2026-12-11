@@ -62,6 +62,63 @@ def calibration_reference_fingerprint(reference: dict[str, Any] | None) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
+def shared_calib_fingerprint_from_utterances(utterances: Sequence[Any]) -> str:
+    """Order-invariant corpus fingerprint shared between PyTorch and OpenVINO/ONNX."""
+    items = sorted(
+        (
+            str(getattr(utt, "id", idx)),
+            round(
+                1000.0
+                * int(np.asarray(utt.samples).size)
+                / max(1, int(getattr(utt, "sample_rate", 16000)))
+            ),
+        )
+        for idx, utt in enumerate(utterances)
+    )
+    payload = json.dumps(items, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def shared_calib_fingerprint_from_reference(reference: dict[str, Any] | None) -> str:
+    """Order-invariant corpus fingerprint matching ``shared_calib_fingerprint_from_utterances``."""
+    if reference is None:
+        return "none"
+    clips = reference.get("clips") or []
+    items = sorted(
+        (
+            str(clip.get("id", "")),
+            round(1000.0 * int(clip.get("frames", 0)) / max(1, int(clip.get("sample_rate", 16000)))),
+        )
+        for clip in clips
+    )
+    payload = json.dumps(items, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def shared_pruning_payload(
+    *,
+    model_name: str,
+    arch: Sequence[int],
+    strategy: str,
+    encoder_keep_ratio: float,
+    decoder_keep_ratio: float,
+    calib_sig: str,
+) -> dict[str, Any]:
+    """Canonical cross-backend key payload so PyTorch, OpenVINO, and ONNX share pruned heads."""
+    from whisper_realtime.openvino_models import checkpoint_name
+
+    return {
+        "version": 1,
+        "scope": "shared",
+        "model": checkpoint_name(model_name),
+        "arch": [int(x) for x in arch],
+        "strategy": strategy,
+        "encoder_keep_ratio": round(float(encoder_keep_ratio), 6),
+        "decoder_keep_ratio": round(float(decoder_keep_ratio), 6),
+        "calib_sig": calib_sig,
+    }
+
+
 def make_cache_key(payload: dict[str, Any]) -> str:
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(canonical).hexdigest()[:24]

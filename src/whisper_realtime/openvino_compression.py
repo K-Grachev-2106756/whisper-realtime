@@ -90,6 +90,7 @@ def optimize_ir(
     calibration_data: Path | None = None,
     encoder_keep_ratio: float = ENCODER_KEEP_RATIO,
     decoder_keep_ratio: float = DECODER_KEEP_RATIO,
+    model_name: str | None = None,
 ) -> dict:
     """Write verified OpenVINO graphs and inference assets to ``destination``.
 
@@ -153,6 +154,7 @@ def optimize_ir(
                     fuse_gelu=fuse_gelu,
                     encoder_keep_ratio=encoder_keep_ratio,
                     decoder_keep_ratio=decoder_keep_ratio,
+                    model_name=model_name,
                 )
             )
     else:

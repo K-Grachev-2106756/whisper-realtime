@@ -22,6 +22,7 @@ from whisper_realtime.openvino_heads import BRANCHES, slice_heads, update_metada
 from whisper_realtime.openvino_models import (
     DECODER_KEEP_RATIO,
     ENCODER_KEEP_RATIO,
+    read_export_meta,
     retained_head_count,
 )
 from whisper_realtime.pruning_cache import (
@@ -31,6 +32,8 @@ from whisper_realtime.pruning_cache import (
     load_cached_pruning,
     make_cache_key,
     save_cached_pruning,
+    shared_calib_fingerprint_from_reference,
+    shared_pruning_payload,
 )
 
 
@@ -324,6 +327,7 @@ def calibrated_export(
     fuse_gelu: bool = True,
     encoder_keep_ratio: float = ENCODER_KEEP_RATIO,
     decoder_keep_ratio: float = DECODER_KEEP_RATIO,
+    model_name: str | None = None,
 ):
     reference, features = calibration if calibration is not None else (None, None)
     core = ov.Core()
@@ -336,14 +340,44 @@ def calibrated_export(
         int(cfg["d_model"]),
         int(cfg["decoder_layers"]),
         int(cfg["decoder_attention_heads"]),
+        int(cfg["d_model"]),
     ]
     calib_sig = calibration_reference_fingerprint(reference)
+    resolved_model = model_name
+    if not resolved_model and source is not None:
+        meta = read_export_meta(Path(source))
+        if meta and meta.get("model"):
+            resolved_model = str(meta["model"])
 
     encoder = read(fp16 / ENCODER)
     enc_sig = _ir_weight_signature(encoder, "self.layers.0.self_attn.out_proj._openvino_orig_weight")
 
     encoder_heads = decoder_heads = None
-    if strategy and not contribution:
+    shared_meta = None
+    shared_key = None
+    if strategy and resolved_model:
+        shared_calib = (
+            "weight-only"
+            if strategy in ("nni-l1", "nni-l2")
+            else shared_calib_fingerprint_from_reference(reference)
+        )
+        shared_meta = shared_pruning_payload(
+            model_name=resolved_model,
+            arch=arch,
+            strategy=strategy,
+            encoder_keep_ratio=encoder_keep_ratio,
+            decoder_keep_ratio=decoder_keep_ratio,
+            calib_sig=shared_calib,
+        )
+        shared_key = make_cache_key(shared_meta)
+        cached_shared = load_cached_pruning(cache_dir, f"shared_{strategy}", shared_key)
+        if cached_shared is not None:
+            encoder_heads = np.asarray(cached_shared["encoder"], dtype=np.int64)
+            decoder_heads = {
+                k: np.asarray(v, dtype=np.int64) for k, v in cached_shared["decoder"].items()
+            }
+
+    if strategy and not contribution and encoder_heads is None:
         nni_calib = "weight-only" if strategy in ("nni-l1", "nni-l2") else calib_sig
         nni_meta = {
             "version": 1,
@@ -384,7 +418,7 @@ def calibrated_export(
             )
 
     details: dict = {}
-    if contribution:
+    if contribution and encoder_heads is None:
         enc_meta = {
             "version": 1,
             "backend": "openvino",
@@ -436,7 +470,7 @@ def calibrated_export(
 
     decoder = read(fp16 / DECODER)
     dec_width = cfg["d_model"]
-    if contribution:
+    if contribution and decoder_heads is None:
         dec_sig = _ir_weight_signature(
             decoder, "self.model.decoder.layers.0.self_attn.out_proj._openvino_orig_weight"
         )
@@ -482,6 +516,23 @@ def calibrated_export(
                 meta=dec_meta,
             )
     if decoder_heads is not None:
+        if shared_key is not None and encoder_heads is not None:
+            shared_path = (
+                cache_dir / f"shared_{strategy}_{shared_key}.json"
+                if cache_dir is not None
+                else None
+            )
+            if shared_path is not None and not shared_path.is_file():
+                save_cached_pruning(
+                    cache_dir,
+                    f"shared_{strategy}",
+                    shared_key,
+                    {
+                        "encoder": encoder_heads.tolist(),
+                        "decoder": {k: v.tolist() for k, v in decoder_heads.items()},
+                    },
+                    meta=shared_meta,
+                )
         slice_heads(decoder, cfg, "decoder", decoder_heads)
         dec_width = decoder_heads["self"].shape[1] * (
             cfg["d_model"] // cfg["decoder_attention_heads"]
