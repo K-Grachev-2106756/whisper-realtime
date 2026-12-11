@@ -4,10 +4,11 @@
 # Runs Phases 0-5 from the agreed CPU experiment plan:
 #   Phase 0: Baselines (PyTorch FP32, CTranslate2 FP32 & INT8)
 #   Phase 1: Torch quantization with vs without torch.compile
-#   Phase 2: Structured head pruning (prune-custom, NNI L1, NNI L2-act, prune-custom + torch-dynamic-int8 + compile)
+#   Phase 2: Structured head pruning (P1: prune-custom FP32, P3: prune-custom + torch-dynamic-int8 + compile)
 #   Phase 3: Encoder-window truncation after pruning (W1: window-20, W2: window-adaptive, W3: dynamic-int8 + compile + window-20)
 #   Phase 4: OpenVINO (FP32, FP16, INT8, INT8/INT4, INT4, GELU fusion, prune-custom, window-20)
 #   Phase 5: ONNX Runtime (FP32, dynamic-int8, static-int8, prune-custom, window-20)
+#   Phase 6: NNI head pruning (P2a: prune-nni-l1, P2b: prune-nni-l2-activation) — run last
 #
 # Usage:
 #   ./experiments/run_schedule.sh --threads 4
@@ -42,7 +43,7 @@ STRATEGY="${STRATEGY:-independent}"
 WINDOW_OVERLAP="${WINDOW_OVERLAP:-2.0}"
 ENCODER_KEEP="${ENCODER_KEEP:-0.4}"
 DECODER_KEEP="${DECODER_KEEP:-0.9}"
-PHASES="${PHASES:-0,1,2,3,4,5}"
+PHASES="${PHASES:-0,1,2,3,4,5,6}"
 ONLY="${ONLY:-}"
 MODELS_DIR="${MODELS_DIR:-}"
 RESULTS_DIR="${RESULTS_DIR:-}"
@@ -73,7 +74,7 @@ Options:
   --window-overlap SEC    Overlapped chunking overlap in seconds (default: ${WINDOW_OVERLAP})
   --encoder-keep RATIO    Encoder head keep ratio for pruning (default: ${ENCODER_KEEP})
   --decoder-keep RATIO    Decoder head keep ratio for pruning (default: ${DECODER_KEEP})
-  --phases LIST           Comma-separated phases to run: 0,1,2,3,4,5 (default: ${PHASES})
+  --phases LIST           Comma-separated phases to run: 0,1,2,3,4,5,6 (default: ${PHASES})
   --only LIST             Comma-separated experiment IDs (e.g. B0,T1,T2,OV5,OX6)
   --models-dir DIR        Directory for exported artifacts (default: models/schedule/<model>)
   --results-dir DIR       Directory for JSON reports and summary (default: results/schedule/<model>)
@@ -563,22 +564,12 @@ run_step 1 T4 "PyTorch dynamic INT8 + torch.compile" \
     --engine whisper --model "$MODEL" --quantization dynamic-int8 --compile
 
 # ---------------------------------------------------------------------------
-# Phase 2 — Structured Head Pruning (PyTorch)
+# Phase 2 — Structured Head Pruning (PyTorch, prune-custom)
 # ---------------------------------------------------------------------------
 run_step 2 P1 "Structured head pruning (prune-custom, FP32)" \
     "$RESULTS_DIR/P1_prune_custom_torch.json" \
     do_export_and_bench "$TORCH_PYTHON" \
     "prune-custom,torch" 1 "" "$RESULTS_DIR/P1_prune_custom_torch.json"
-
-run_step 2 P2a "Structured head pruning (prune-nni-l1, FP32)" \
-    "$RESULTS_DIR/P2a_prune_nni_l1_torch.json" \
-    do_export_and_bench "$NNI_PYTHON" \
-    "prune-nni-l1,torch" 0 "" "$RESULTS_DIR/P2a_prune_nni_l1_torch.json"
-
-run_step 2 P2b "Structured head pruning (prune-nni-l2-activation, FP32)" \
-    "$RESULTS_DIR/P2b_prune_nni_l2_act_torch.json" \
-    do_export_and_bench "$NNI_PYTHON" \
-    "prune-nni-l2-activation,torch" 1 "" "$RESULTS_DIR/P2b_prune_nni_l2_act_torch.json"
 
 run_step 2 P3 "prune-custom + PyTorch dynamic INT8 + compile" \
     "$RESULTS_DIR/P3_prune_custom_torch_dynamic_int8_compile.json" \
@@ -729,6 +720,19 @@ run_step 5 OX9 "prune-custom + ONNX static QDQ INT8 + window-20" \
     "prune-custom,onnx,onnx-static-int8,window-20" 1 \
     "$MODELS_DIR/onnx-prune-custom-static-int8-window20" \
     "$RESULTS_DIR/OX9_prune_custom_onnx_static_int8_window20.json"
+
+# ---------------------------------------------------------------------------
+# Phase 6 — NNI Head Pruning (run last)
+# ---------------------------------------------------------------------------
+run_step 6 P2a "Structured head pruning (prune-nni-l1, FP32)" \
+    "$RESULTS_DIR/P2a_prune_nni_l1_torch.json" \
+    do_export_and_bench "$NNI_PYTHON" \
+    "prune-nni-l1,torch" 0 "" "$RESULTS_DIR/P2a_prune_nni_l1_torch.json"
+
+run_step 6 P2b "Structured head pruning (prune-nni-l2-activation, FP32)" \
+    "$RESULTS_DIR/P2b_prune_nni_l2_act_torch.json" \
+    do_export_and_bench "$NNI_PYTHON" \
+    "prune-nni-l2-activation,torch" 1 "" "$RESULTS_DIR/P2b_prune_nni_l2_act_torch.json"
 
 # ---------------------------------------------------------------------------
 # Summary
