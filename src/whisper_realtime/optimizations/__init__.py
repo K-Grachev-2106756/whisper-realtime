@@ -18,6 +18,7 @@ from whisper_realtime.optimizations.pipeline import (
 )
 from whisper_realtime.optimizations.pruning import HeadPruning
 from whisper_realtime.optimizations.torch_ops import (
+    DEFAULT_WINDOW_MARGIN_S,
     DEFAULT_WINDOW_OVERLAP_S,
     ENCODER_WINDOWS,
     EncoderWindow,
@@ -29,6 +30,7 @@ from whisper_realtime.optimizations.torch_ops import (
 )
 
 __all__ = [
+    "DEFAULT_WINDOW_MARGIN_S",
     "DEFAULT_WINDOW_OVERLAP_S",
     "ENCODER_WINDOWS",
     "EncoderWindow",

@@ -23,7 +23,10 @@ from whisper_realtime.optimizations.pipeline import (
     OptimizationPipeline,
     parse_steps,
 )
-from whisper_realtime.optimizations.torch_ops import DEFAULT_WINDOW_OVERLAP_S
+from whisper_realtime.optimizations.torch_ops import (
+    DEFAULT_WINDOW_MARGIN_S,
+    DEFAULT_WINDOW_OVERLAP_S,
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -91,8 +94,18 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=DEFAULT_WINDOW_OVERLAP_S,
         help=(
-            "Overlap in seconds when an utterance exceeds the encoder window "
-            "(applies to window-20, window-30, and >30s window-adaptive). Default: 2.0."
+            "Overlap in seconds when an utterance exceeds the active chunk length "
+            "(applies to window-20, window-30, and long window-adaptive clips). Default: 2.0."
+        ),
+    )
+    parser.add_argument(
+        "--window-margin",
+        type=float,
+        default=DEFAULT_WINDOW_MARGIN_S,
+        help=(
+            "Trailing silence margin in seconds reserved inside fixed encoder windows "
+            "(e.g. 3.0s caps window-20 audio chunks to 17s so greedy decoding does not loop). "
+            "Default: 3.0."
         ),
     )
     parser.add_argument("--calibration-data", type=Path, default=None, help="Audio dir or JSONL manifest for calibration.")
@@ -147,6 +160,7 @@ def main(argv: list[str] | None = None) -> int:
         decoder_keep_ratio=args.decoder_keep_ratio,
         ov_scheme=args.ov_scheme,
         window_overlap_s=args.window_overlap,
+        window_margin_s=args.window_margin,
     )
     pipeline = OptimizationPipeline(steps)
     utterances, calibration = _load_calibration_utterances(args)

@@ -22,6 +22,7 @@ from whisper_realtime.optimizations.openvino_ops import (
 )
 from whisper_realtime.optimizations.pruning import HeadPruning
 from whisper_realtime.optimizations.torch_ops import (
+    DEFAULT_WINDOW_MARGIN_S,
     DEFAULT_WINDOW_OVERLAP_S,
     EncoderWindow,
     TorchBackend,
@@ -196,6 +197,7 @@ def parse_steps(
     decoder_keep_ratio: float = DECODER_KEEP_RATIO,
     ov_scheme: str = "symmetric",
     window_overlap_s: float = DEFAULT_WINDOW_OVERLAP_S,
+    window_margin_s: float = DEFAULT_WINDOW_MARGIN_S,
 ) -> list[OptimizationStep]:
     """Parse human-friendly step tokens into ``OptimizationStep`` instances."""
     tokens: list[str] = []
@@ -231,7 +233,11 @@ def parse_steps(
             steps.append(TorchCompile(False))
         elif token in ("window-30", "window-20", "window-adaptive"):
             steps.append(
-                EncoderWindow(token.removeprefix("window-"), overlap_s=window_overlap_s)
+                EncoderWindow(
+                    token.removeprefix("window-"),
+                    overlap_s=window_overlap_s,
+                    margin_s=window_margin_s,
+                )
             )
         elif token == "prune":
             steps.append(

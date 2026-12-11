@@ -38,6 +38,7 @@ from whisper_realtime.torch_pruning import apply_pruned_heads, select_torch_head
 ALL_TORCH_QUANT_SCHEMES = tuple(QUANTIZATION_TARGETS) + QUANT_SCHEMES
 ENCODER_WINDOWS = ("30", "20", "adaptive")
 DEFAULT_WINDOW_OVERLAP_S = 2.0
+DEFAULT_WINDOW_MARGIN_S = 3.0
 _WHISPER_HOP_LENGTH = 160
 _WORD_CLEAN_RE = re.compile(r"[^a-z0-9']+")
 
@@ -90,14 +91,16 @@ def merge_overlapped_texts(left: str, right: str, *, max_overlap_words: int = 12
 def iter_overlapped_segments(
     audio: np.ndarray,
     sample_rate: int,
-    window_s: int,
+    window_s: float,
     overlap_s: float,
 ):
     """Yield slices of ``audio`` up to ``window_s`` seconds with ``overlap_s`` overlap."""
     win_samples = int(round(window_s * sample_rate))
     overlap_samples = int(round(overlap_s * sample_rate))
+    if win_samples <= 0:
+        raise ValueError(f"window_s must be positive, got {window_s}")
     if overlap_samples < 0 or overlap_samples >= win_samples:
-        raise ValueError(f"overlap_s must be in [0, {window_s}), got {overlap_s}")
+        raise ValueError(f"overlap_s must be in [0, {window_s:g}), got {overlap_s}")
     stride = win_samples - overlap_samples
     total = int(audio.size)
     offset = 0
@@ -148,10 +151,16 @@ class TorchCompile(OptimizationStep):
 
 @dataclass(frozen=True)
 class EncoderWindow(OptimizationStep):
-    """Trim Whisper's encoder mel window (30s, 20s, or adaptive 10/20/30s) with safe overlap."""
+    """Trim Whisper's encoder mel window (30s, 20s, or adaptive 10/20/30s) with safe overlap.
+
+    ``margin_s`` reserves trailing silence padding inside fixed encoder windows
+    (e.g. max 17s speech inside a 20s encoder window when ``margin_s=3.0``) so
+    greedy Whisper decoding sees end-of-speech silence instead of looping.
+    """
 
     window: str = "20"
     overlap_s: float = DEFAULT_WINDOW_OVERLAP_S
+    margin_s: float = DEFAULT_WINDOW_MARGIN_S
 
     def __post_init__(self) -> None:
         value = str(self.window).strip()
@@ -159,12 +168,18 @@ class EncoderWindow(OptimizationStep):
             known = ", ".join(ENCODER_WINDOWS)
             raise ValueError(f"EncoderWindow must be one of {known}, got {self.window!r}")
         max_window = 20.0 if value == "20" else 30.0
-        if self.overlap_s < 0.0 or self.overlap_s >= max_window:
+        if self.margin_s < 0.0 or self.margin_s >= max_window:
             raise ValueError(
-                f"overlap_s must be in [0, {max_window:g}), got {self.overlap_s}"
+                f"margin_s must be in [0, {max_window:g}), got {self.margin_s}"
+            )
+        effective_chunk = max_window - float(self.margin_s)
+        if self.overlap_s < 0.0 or self.overlap_s >= effective_chunk:
+            raise ValueError(
+                f"overlap_s must be in [0, {effective_chunk:g}), got {self.overlap_s}"
             )
         object.__setattr__(self, "window", value)
         object.__setattr__(self, "overlap_s", float(self.overlap_s))
+        object.__setattr__(self, "margin_s", float(self.margin_s))
         object.__setattr__(self, "name", f"window-{value}")
         object.__setattr__(self, "category", "encoder_window")
 
@@ -185,6 +200,7 @@ class EncoderWindowEngine:
         window: str = "20",
         *,
         overlap_s: float = DEFAULT_WINDOW_OVERLAP_S,
+        margin_s: float = DEFAULT_WINDOW_MARGIN_S,
         runtime_trim: bool = True,
     ) -> None:
         value = str(window).strip()
@@ -194,11 +210,15 @@ class EncoderWindowEngine:
         if not runtime_trim and value == "adaptive":
             raise ValueError("window-adaptive requires runtime_trim=True (TorchBackend only)")
         max_window = 20.0 if value == "20" else 30.0
-        if overlap_s < 0.0 or overlap_s >= max_window:
-            raise ValueError(f"overlap_s must be in [0, {max_window:g}), got {overlap_s}")
+        if margin_s < 0.0 or margin_s >= max_window:
+            raise ValueError(f"margin_s must be in [0, {max_window:g}), got {margin_s}")
+        effective_chunk = max_window - float(margin_s)
+        if overlap_s < 0.0 or overlap_s >= effective_chunk:
+            raise ValueError(f"overlap_s must be in [0, {effective_chunk:g}), got {overlap_s}")
         self._engine = engine
         self.encoder_window = value
         self.overlap_s = float(overlap_s)
+        self.margin_s = float(margin_s)
         self.runtime_trim = bool(runtime_trim)
 
     @property
@@ -220,6 +240,7 @@ class EncoderWindowEngine:
             **engine_details(self._engine),
             "encoder_window": self.encoder_window,
             "window_overlap_s": self.overlap_s,
+            "window_margin_s": self.margin_s,
         }
 
     def transcribe(self, samples: np.ndarray, sample_rate: int) -> str:
@@ -231,20 +252,27 @@ class EncoderWindowEngine:
                 f"EncoderWindowEngine expects {TARGET_SAMPLE_RATE} Hz audio, got {sample_rate}"
             )
         if self.encoder_window == "30":
-            if self.overlap_s > 0.0 and audio.size > 30 * TARGET_SAMPLE_RATE:
-                return self._transcribe_chunked(audio, sample_rate, window_s=30, trim=False)
+            chunk_s = 30.0 - self.margin_s
+            if self.overlap_s > 0.0 and audio.size > int(round(chunk_s * TARGET_SAMPLE_RATE)):
+                return self._transcribe_chunked(
+                    audio, sample_rate, window_s=30, chunk_s=chunk_s, trim=False
+                )
             return self._engine.transcribe(audio, sample_rate)
         if self.encoder_window == "adaptive":
             for seconds in (10, 20):
                 if audio.size <= (seconds - 5) * TARGET_SAMPLE_RATE:
                     return self._transcribe_shortened(audio, sample_rate, seconds)
-            if self.overlap_s > 0.0 and audio.size > 30 * TARGET_SAMPLE_RATE:
-                return self._transcribe_chunked(audio, sample_rate, window_s=30, trim=False)
+            chunk_s = 30.0 - self.margin_s
+            if self.overlap_s > 0.0 and audio.size > int(round(chunk_s * TARGET_SAMPLE_RATE)):
+                return self._transcribe_chunked(
+                    audio, sample_rate, window_s=30, chunk_s=chunk_s, trim=False
+                )
             return self._engine.transcribe(audio, sample_rate)
         return self._transcribe_chunked(
             audio,
             sample_rate,
             window_s=20,
+            chunk_s=20.0 - self.margin_s,
             trim=self.runtime_trim,
         )
 
@@ -254,10 +282,11 @@ class EncoderWindowEngine:
         sample_rate: int,
         *,
         window_s: int,
+        chunk_s: float,
         trim: bool,
     ) -> str:
         merged = ""
-        for segment in iter_overlapped_segments(audio, sample_rate, window_s, self.overlap_s):
+        for segment in iter_overlapped_segments(audio, sample_rate, chunk_s, self.overlap_s):
             piece = (
                 self._transcribe_shortened(segment, sample_rate, window_s)
                 if trim
@@ -306,6 +335,7 @@ def wrap_encoder_window(
         engine,
         window.window,
         overlap_s=window.overlap_s,
+        margin_s=window.margin_s,
         runtime_trim=runtime_trim,
     )
 
