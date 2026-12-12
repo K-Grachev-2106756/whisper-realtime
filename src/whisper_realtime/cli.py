@@ -35,13 +35,13 @@ def build_parser() -> argparse.ArgumentParser:
             "--strategy growing-buffer\n"
             "  whisper-bench --model tiny.en --device cpu --quantization dynamic-int8 "
             "--limit 20 --output results/tiny-int8.json\n"
-            "  whisper-bench --engine faster-whisper --model tiny.en --compute-type int8 "
+            "  whisper-bench --engine ctranslate2 --model tiny.en --compute-type int8 "
             "--threads 8\n"
             "  whisper-bench --engine openvino --model tiny.en --weight-format int8 "
             "--limit 20 --output results/tiny-openvino.json\n"
             "  whisper-bench --engine onnx --model tiny.en --dtype fp16 --device cuda "
             "--limit 20 --output results/tiny-onnx.json\n"
-            "  whisper-bench --engine quantization --model tiny.en --quantization static-int4 "
+            "  whisper-bench --engine torch --model tiny.en --quantization static-int4 "
             "--dtype fp16 --device cuda --limit 20 --output results/tiny-int4-cuda.json\n"
         ),
     )
@@ -53,7 +53,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_WEIGHT_FORMAT,
         help=(
             "OpenVINO weight format. Selects models/openvino/<model>-<format> "
-            "produced by whisper-openvino-export. Default: int8."
+            "produced by whisper-export. Default: int8."
         ),
     )
     parser.add_argument(
@@ -62,7 +62,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_ONNX_DTYPE,
         help=(
             "Floating-point width. ONNX selects models/onnx/<model>-<dtype> "
-            "produced by whisper-onnx-export. quantization runs the floating-point "
+            "produced by whisper-export. torch runs the floating-point "
             "part of Whisper at this width; fp16 requires CUDA. Default: fp32."
         ),
     )
@@ -72,9 +72,9 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help=(
-            "Thread count. Whisper and the quantization engine set torch threads; "
+            "Thread count. Whisper and the torch engine set torch threads; "
             "OpenVINO sets INFERENCE_NUM_THREADS; ONNX sets intra_op_num_threads; "
-            "faster-whisper sets cpu_threads."
+            "ctranslate2 sets cpu_threads."
         ),
     )
     parser.add_argument("--language", default="en")
@@ -83,7 +83,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "Request fp16 from openai-whisper. CPU runs stay on fp32. "
-            "OpenVINO precision is --weight-format. ONNX and quantization use --dtype."
+            "OpenVINO precision is --weight-format. ONNX and torch use --dtype."
         ),
     )
     parser.add_argument(
@@ -92,10 +92,10 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "INT4 or INT8 linear layers. whisper: dynamic-int8, encoder-int8, decoder-int8, "
-            "applied when the model loads and only on CPU. quantization: static-int8, "
+            "applied when the model loads and only on CPU. torch: static-int8, "
             "static-int4, encoder-static-int8, encoder-static-int4, decoder-static-int8, "
-            "decoder-static-int4, loaded from whisper-quant-export on CPU or CUDA. "
-            "Default for --engine quantization: static-int8."
+            "decoder-static-int4, loaded from whisper-export on CPU or CUDA. "
+            "Default for --engine torch: static-int8."
         ),
     )
     parser.add_argument(
@@ -104,9 +104,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Precast CUDA projections, convolutions and token embeddings once. Requires --fp16.",
     )
     parser.add_argument(
+        "--compile",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "Compile Whisper's encoder with torch.compile as a separate step "
+            "(supported by --engine whisper and --engine torch). Default: off."
+        ),
+    )
+    parser.add_argument(
         "--compute-type",
         choices=("float32", "int8"),
-        help="CPU precision for faster-whisper.",
+        help="CPU precision for ctranslate2.",
     )
     parser.add_argument("--temperature", type=float, default=0.0)
     parser.add_argument("--beam-size", type=int, default=None, help="Default is greedy decoding.")
@@ -223,7 +232,7 @@ def build_engine(args: argparse.Namespace):
     """Construct the selected engine.
 
     The CLI knows how to build the stock Whisper, OpenVINO, ONNX, and
-    faster-whisper engines. Other registered engines are constructed with no
+    ctranslate2 engines. Other registered engines are constructed with no
     extra arguments; pass a ready object to ``run_benchmark`` when the
     constructor needs experiment-specific settings.
     """
@@ -240,6 +249,7 @@ def build_engine(args: argparse.Namespace):
             beam_size=args.beam_size,
             condition_on_previous_text=args.condition_on_previous_text,
             quantization=args.quantization,
+            compile_encoder=args.compile,
             download_root=str(args.download_root) if args.download_root else None,
         )
     if args.engine == "openvino":
@@ -265,9 +275,9 @@ def build_engine(args: argparse.Namespace):
             condition_on_previous_text=args.condition_on_previous_text,
             dtype=args.dtype,
         )
-    if args.engine == "quantization":
+    if args.engine == "torch":
         return create_engine(
-            "quantization",
+            "torch",
             model_name=args.model,
             device=args.device,
             num_threads=args.threads,
@@ -277,11 +287,12 @@ def build_engine(args: argparse.Namespace):
             condition_on_previous_text=args.condition_on_previous_text,
             quantization=args.quantization or DEFAULT_QUANT_SCHEME,
             fp16=args.fp16 or args.dtype == "fp16",
+            compile_encoder=args.compile,
             download_root=str(args.download_root) if args.download_root else None,
         )
-    if args.engine == "faster-whisper":
+    if args.engine == "ctranslate2":
         return create_engine(
-            "faster-whisper",
+            "ctranslate2",
             model_name=args.model,
             compute_type=args.compute_type or "float32",
             num_threads=args.threads,
@@ -330,35 +341,37 @@ def _load_corpus(args: argparse.Namespace):
 
 
 def _validate(args: argparse.Namespace) -> None:
-    if args.compute_type and args.engine != "faster-whisper":
-        raise SystemExit("--compute-type requires --engine faster-whisper")
+    if args.compile and args.engine not in ("whisper", "torch"):
+        raise SystemExit("--compile requires --engine whisper or --engine torch")
+    if args.compute_type and args.engine != "ctranslate2":
+        raise SystemExit("--compute-type requires --engine ctranslate2")
     if args.engine == "whisper" and args.quantization in QUANT_SCHEMES:
         raise SystemExit(
             f"{args.quantization} is a saved model. "
-            "Run whisper-quant-export, then whisper-bench --engine quantization."
+            "Run whisper-export --steps torch-int8, then whisper-bench --engine torch."
         )
-    if args.engine == "quantization":
+    if args.engine == "torch":
         scheme = args.quantization or DEFAULT_QUANT_SCHEME
         if scheme not in QUANT_SCHEMES:
             known = ", ".join(QUANT_SCHEMES)
             raise SystemExit(
-                "--engine quantization loads a whisper-quant-export directory. "
+                "--engine torch loads a whisper-export export directory. "
                 f"Choose --quantization from {known}."
             )
         device = str(args.device).strip().lower()
         if not (device == "cpu" or device.startswith("cuda")):
-            raise SystemExit("--engine quantization supports cpu and cuda")
+            raise SystemExit("--engine torch supports cpu and cuda")
         if args.dtype == "bf16":
-            raise SystemExit("--dtype bf16 is not used by --engine quantization. Choose fp32 or fp16.")
+            raise SystemExit("--dtype bf16 is not used by --engine torch. Choose fp32 or fp16.")
         if (args.fp16 or args.dtype == "fp16") and not device.startswith("cuda"):
-            raise SystemExit("--dtype fp16 with --engine quantization requires --device cuda")
+            raise SystemExit("--dtype fp16 with --engine torch requires --device cuda")
         if args.precast_fp16:
-            raise SystemExit("--precast-fp16 does not apply to --engine quantization")
-    if args.engine == "faster-whisper" and (
+            raise SystemExit("--precast-fp16 does not apply to --engine torch")
+    if args.engine == "ctranslate2" and (
         args.device != "cpu" or args.quantization or args.fp16 or args.precast_fp16
     ):
         raise SystemExit(
-            "faster-whisper CPU comparisons use --device cpu and --compute-type float32 or int8"
+            "ctranslate2 CPU comparisons use --device cpu and --compute-type float32 or int8"
         )
     if args.precast_fp16 and (not args.fp16 or not args.device.startswith("cuda")):
         raise SystemExit("--precast-fp16 requires --device cuda and --fp16")
@@ -384,18 +397,24 @@ def _default_output(args: argparse.Namespace) -> Path:
         label = f"{args.model}-{args.weight_format}"
     elif args.engine == "onnx":
         label = f"{args.model}-{args.dtype}"
-    elif args.engine == "faster-whisper":
+    elif args.engine == "ctranslate2":
         label = f"{args.model}-{args.compute_type or 'float32'}"
-    elif args.engine == "quantization":
+    elif args.engine == "torch":
         label = f"{args.model}-{args.quantization or DEFAULT_QUANT_SCHEME}"
     elif args.engine == "whisper":
         label = args.model
     else:
         label = args.engine
-    if args.quantization and args.engine != "quantization":
+    if args.quantization and args.engine != "torch":
         label = f"{label}-{args.quantization}"
+    if args.compile:
+        label = f"{label}-compiled"
     return Path("results") / f"{args.engine}-{label}-{stamp}.json"
 
 
 def _stderr(message: str) -> None:
     print(message, file=sys.stderr, flush=True)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

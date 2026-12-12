@@ -1,17 +1,48 @@
 """Names and directories shared by the OpenVINO export and the benchmark engine.
 
 The export writes ``models/openvino/<checkpoint>-<weight-format>``. The engine
-reads that directory, so ``whisper-bench --model tiny.en`` finds the IR that
-``whisper-openvino-export --model tiny.en`` produced.
+reads that directory, so ``whisper-bench --engine openvino --model tiny.en``
+finds the IR that ``whisper-export --model tiny.en --steps openvino,ov-int8`` produced.
 """
 
 import json
+import math
 from pathlib import Path
 
 WEIGHT_FORMATS = ("fp32", "fp16", "int8", "int4")
+NNI_CRITERIA = {
+    "nni-l1": "l1_weight",
+    "nni-l2": "l2_weight",
+    "nni-l1-activation": "l1_activation",
+    "nni-l2-activation": "l2_activation",
+}
+PRUNING_STRATEGIES = ("custom", *NNI_CRITERIA)
+ENCODER_KEEP_RATIO = 0.4
+DECODER_KEEP_RATIO = 0.9
 DEFAULT_WEIGHT_FORMAT = "int8"
 DEFAULT_MODELS_ROOT = Path("models") / "openvino"
 EXPORT_META_NAME = "whisper_openvino.json"
+
+
+def retained_head_count(heads: int, ratio: float) -> int:
+    """Round the per-layer budget to whole heads and keep at least one."""
+    if not (0.0 < ratio <= 1.0):
+        raise ValueError(f"keep ratio must be in (0, 1], got {ratio}")
+    if ratio >= 1.0:
+        return heads
+    return max(1, min(heads - 1, math.floor(heads * ratio + 0.5)))
+
+
+def pruning_strategy(prune: bool | str | None) -> str | None:
+    if prune is True:
+        return "custom"
+    if prune is None or prune is False:
+        return None
+    if prune not in PRUNING_STRATEGIES:
+        raise ValueError(
+            f"Unknown pruning strategy {prune!r}. Choose from {', '.join(PRUNING_STRATEGIES)}"
+        )
+    return prune
 
 
 def check_weight_format(weight_format: str) -> str:
@@ -89,15 +120,35 @@ def default_export_dir(
     return base / f"{checkpoint_name(model)}-{weight_format}"
 
 
-def write_export_meta(directory: Path, model: str, weight_format: str, repo: str) -> Path:
+def write_export_meta(
+    directory: Path,
+    model: str,
+    weight_format: str,
+    repo: str,
+    *,
+    compression: dict | None = None,
+) -> Path:
     """Record which checkpoint produced this IR directory.
 
     The benchmark engine reads the file so a renamed folder still knows
     whether the graph is English-only.
     """
+    source = Path(model)
+    if source.is_file():
+        model = (
+            source.resolve().parent.name
+            if source.stem in ("model", "pytorch_model")
+            else source.stem
+        )
+    precision = check_weight_format(weight_format)
+    if compression:
+        enc = check_weight_format(compression["encoder"])
+        dec = check_weight_format(compression["decoder"])
+        precision = enc if enc == dec else f"{enc}-{dec}"
     payload = {
+        **(compression or {}),
         "model": checkpoint_name(model),
-        "weight_format": check_weight_format(weight_format),
+        "weight_format": precision,
         "repo": repo,
     }
     path = directory / EXPORT_META_NAME
@@ -121,7 +172,7 @@ def resolve_model_dir(
     root: Path | None = None,
     model_dir: Path | None = None,
 ) -> Path:
-    """Find an exported IR directory.
+    """Find an exported OpenVINO IR directory.
 
     An explicit directory wins. Otherwise a model name is looked up under
     ``models/openvino/<checkpoint>-<weight-format>``.
@@ -140,5 +191,5 @@ def resolve_model_dir(
     checkpoint = checkpoint_name(model)
     raise FileNotFoundError(
         f"OpenVINO model not found at {path}. Export it with "
-        f"whisper-openvino-export --model {checkpoint} --weight-format {weight_format}"
+        f"whisper-export --model {checkpoint} --steps openvino,ov-{weight_format}"
     )

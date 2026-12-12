@@ -1,8 +1,10 @@
-"""INT4/INT8 Whisper loaded from a whisper-quant-export directory.
+"""TorchAO INT4/INT8 Whisper loaded from a whisper-export export directory.
 
-``transcribe`` is the stock Whisper call. Linear weights are loaded as integers.
-CPU matmul uses the packed kernel; CUDA restores them once and uses the ordinary
-GEMM. The benchmark does not calibrate again.
+``transcribe`` is the stock Whisper call. Saved TorchAO quantized weight
+tensors (with calibrated scales inside ``nn.Linear.weight``) are installed on
+the checkpoint. Encoder compilation with ``torch.compile`` is an optional
+separate step controlled by ``compile_encoder`` (``--compile`` / ``--no-compile``).
+The benchmark does not calibrate again.
 """
 
 from pathlib import Path
@@ -19,11 +21,13 @@ from whisper_realtime.quant_models import (
     resolve_model_dir,
 )
 from whisper_realtime.static_quant import (
+    compile_quantized_encoder,
     install_quantized_linears,
     load_fp32_whisper,
-    load_quantized_weights,
+    load_quantized_checkpoint,
     weights_path,
 )
+from whisper_realtime.torch_pruning import apply_pruned_heads
 
 
 def load_quantized_whisper(
@@ -32,10 +36,12 @@ def load_quantized_whisper(
     model_dir: Path,
     download_root: str | None,
     device: str = "cpu",
+    *,
+    compile_encoder: bool = False,
 ) -> tuple[Any, int]:
-    """Load the fp32 checkpoint, swap in the saved integer linears, and place it."""
+    """Load the fp32 checkpoint, apply optional head pruning, install TorchAO weights, and place it."""
     scheme = check_quantization(scheme)
-    saved_scheme, specs = load_quantized_weights(weights_path(model_dir))
+    saved_scheme, specs, pruned_heads = load_quantized_checkpoint(weights_path(model_dir))
     if saved_scheme != scheme:
         raise ValueError(f"{model_dir} holds {saved_scheme}, not {scheme}")
     meta = read_export_meta(model_dir)
@@ -44,14 +50,18 @@ def load_quantized_whisper(
             f"{model_dir} was exported as {meta.get('quantization')}, not {scheme}"
         )
     model = load_fp32_whisper(model_name, download_root)
+    if pruned_heads is not None:
+        apply_pruned_heads(model, pruned_heads)
     count = install_quantized_linears(model, scheme, specs)
     if str(device).startswith("cuda"):
         prepare_cuda_runtime()
         model.to(device)
+    if compile_encoder:
+        compile_quantized_encoder(model, scheme)
     return model, count
 
 
-@register_engine("quantization")
+@register_engine("torch")
 class QuantizationWhisperEngine(OpenAIWhisperEngine):
     """Whisper whose linear layers were calibrated and saved ahead of time."""
 
@@ -72,6 +82,7 @@ class QuantizationWhisperEngine(OpenAIWhisperEngine):
         temperature: float = 0.0,
         condition_on_previous_text: bool = False,
         beam_size: int | None = None,
+        compile_encoder: bool = False,
         transcribe_options: dict[str, Any] | None = None,
     ) -> None:
         text = str(device).strip().lower()
@@ -93,6 +104,7 @@ class QuantizationWhisperEngine(OpenAIWhisperEngine):
             condition_on_previous_text=condition_on_previous_text,
             beam_size=beam_size,
             quantization=None,
+            compile_encoder=compile_encoder,
             transcribe_options=transcribe_options,
         )
         self.scheme = scheme
@@ -105,7 +117,8 @@ class QuantizationWhisperEngine(OpenAIWhisperEngine):
 
     @property
     def name(self) -> str:
-        return f"quantization-{self.model_name}-{self.scheme}-{self.device}"
+        suffix = "-compiled" if self.compile_encoder else ""
+        return f"torch-{self.model_name}-{self.scheme}-{self.device}{suffix}"
 
     def describe(self) -> dict[str, Any]:
         meta = self._export_meta()
@@ -116,7 +129,7 @@ class QuantizationWhisperEngine(OpenAIWhisperEngine):
         else:
             layers = 0
         details: dict[str, Any] = {
-            "kind": "quantization",
+            "kind": "torch",
             "model": self.model_name,
             "device": self.device,
             "quantization": self.scheme,
@@ -129,6 +142,7 @@ class QuantizationWhisperEngine(OpenAIWhisperEngine):
             "condition_on_previous_text": self.condition_on_previous_text,
             "beam_size": self.beam_size,
             "num_threads": self.num_threads,
+            "compile_encoder": self.compile_encoder,
         }
         if meta is not None:
             details["exported_model"] = meta.get("model")
@@ -166,8 +180,14 @@ class QuantizationWhisperEngine(OpenAIWhisperEngine):
             )
             self._resolved_dir = model_dir
             self._meta_checked = False
+            meta = self._export_meta()
+            base_model = (
+                str(meta["model"])
+                if meta is not None and meta.get("model") and Path(self.model_name).is_dir()
+                else self.model_name
+            )
             self._model, self._quantized_layers = load_quantized_whisper(
-                self.model_name,
+                base_model,
                 self.scheme,
                 model_dir,
                 self.download_root,

@@ -13,6 +13,7 @@ from whisper_realtime.engines.openai_whisper import OpenAIWhisperEngine
 from whisper_realtime.engines.openvino_whisper import OpenVINOWhisperEngine
 from whisper_realtime.engines.quant_whisper import QuantizationWhisperEngine
 from whisper_realtime.engines.registry import create_engine, register_engine
+from whisper_realtime.optimizations import OptimizationPipeline, parse_steps
 from whisper_realtime.streaming.adapter import StreamingAdapter
 
 __all__ = [
@@ -23,12 +24,14 @@ __all__ = [
     "OnnxWhisperEngine",
     "OpenAIWhisperEngine",
     "OpenVINOWhisperEngine",
+    "OptimizationPipeline",
     "QuantizationWhisperEngine",
     "StreamingAdapter",
     "Utterance",
     "create_engine",
     "load_librispeech",
     "load_manifest",
+    "parse_steps",
     "register_engine",
     "run_benchmark",
 ]

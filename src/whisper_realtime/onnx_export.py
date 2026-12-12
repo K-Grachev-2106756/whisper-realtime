@@ -6,7 +6,6 @@ A one-second silence clip then goes through that engine, so a failed graph is
 reported before a benchmark run.
 """
 
-import argparse
 import importlib
 import sys
 from pathlib import Path
@@ -16,70 +15,11 @@ import numpy as np
 from whisper_realtime.audio import TARGET_SAMPLE_RATE
 from whisper_realtime.onnx_models import (
     DEFAULT_ONNX_DTYPE,
-    ONNX_DTYPES,
     check_dtype,
     default_export_dir,
     huggingface_repo,
     write_export_meta,
 )
-
-
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="whisper-onnx-export",
-        description="Convert a Whisper checkpoint to ONNX for ONNX Runtime.",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=(
-            "examples:\n"
-            "  whisper-onnx-export --model tiny.en\n"
-            "  whisper-onnx-export --model base.en --dtype fp16\n"
-            "  whisper-onnx-export --model openai/whisper-small --dtype fp32\n"
-        ),
-    )
-    parser.add_argument(
-        "--model",
-        default="tiny.en",
-        help=(
-            "Whisper size (tiny, tiny.en, base, base.en, small, small.en, "
-            "medium, medium.en, large-v3, turbo) or a Hugging Face repo id. "
-            "Default: tiny.en"
-        ),
-    )
-    parser.add_argument(
-        "--dtype",
-        choices=ONNX_DTYPES,
-        default=DEFAULT_ONNX_DTYPE,
-        help="Floating-point precision of the exported graph. Default: fp32.",
-    )
-    parser.add_argument(
-        "--output",
-        type=Path,
-        default=None,
-        help="ONNX directory. Default: models/onnx/<model>-<dtype>.",
-    )
-    parser.add_argument(
-        "--force",
-        action="store_true",
-        help="Replace an existing export directory.",
-    )
-    parser.add_argument(
-        "--check",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Load the graph and transcribe one second of silence. Default: on.",
-    )
-    parser.add_argument(
-        "--device",
-        default="cpu",
-        help="Device used by the check: cpu or cuda. Default: cpu.",
-    )
-    parser.add_argument(
-        "--threads",
-        type=int,
-        default=None,
-        help="intra_op_num_threads for the check.",
-    )
-    return parser
 
 
 def optimum_dtype(dtype: str) -> str:
@@ -473,27 +413,6 @@ def export_model(
     return destination
 
 
-def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
-    if args.threads is not None and args.threads < 1:
-        raise SystemExit("--threads must be >= 1")
-    destination = export_model(
-        args.model,
-        dtype=args.dtype,
-        output=args.output,
-        force=args.force,
-        check=args.check,
-        device=args.device,
-        num_threads=args.threads,
-    )
-    print(f"model: {destination}")
-    print(
-        "bench: whisper-bench --engine onnx "
-        f"--model {args.model} --dtype {args.dtype} --device {args.device}"
-    )
-    return 0
-
-
 def _prepare_destination(destination: Path, force: bool) -> None:
     if destination.exists() and not destination.is_dir():
         raise FileExistsError(f"export path is a file: {destination}")
@@ -510,7 +429,3 @@ def _prepare_destination(destination: Path, force: bool) -> None:
 
 def _stderr(message: str) -> None:
     print(message, file=sys.stderr, flush=True)
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
